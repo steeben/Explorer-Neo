@@ -136,7 +136,7 @@ pub fn register_app(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     base.create(format!(r"{PROGID}\shell\open\command"))?.set_string("", format!("\"{exe}\" \"%1\""))?;
     // the name and icon "Open with" / Default apps show for this handler
     let app = base.create(format!(r"{PROGID}\Application"))?;
-    app.set_string("ApplicationName", "rustyfiles")?;
+    app.set_string("ApplicationName", "Explorer Neo")?;
     app.set_string("ApplicationIcon", format!("\"{exe}\",0"))?;
     app.set_string("ApplicationCompany", "rustyfiles")?;
     for e in ARCHIVE_EXTS {
@@ -145,7 +145,7 @@ pub fn register_app(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     let root = software_root(classes_root);
     let caps_path = format!(r"{root}\rustyfiles\Capabilities");
     let caps = CURRENT_USER.create(&caps_path)?;
-    caps.set_string("ApplicationName", "rustyfiles")?;
+    caps.set_string("ApplicationName", "Explorer Neo")?;
     caps.set_string("ApplicationDescription", "Hızlı dosya yöneticisi")?;
     let fa = caps.create("FileAssociations")?;
     for e in ARCHIVE_EXTS {
@@ -230,7 +230,14 @@ fn verb_command(classes_root: &str, verb: &str) -> Option<String> {
 }
 
 fn ours(classes_root: &str, verb: &str) -> bool {
-    verb_command(classes_root, verb).is_some_and(|v| v.to_lowercase().contains("rustyfiles"))
+    verb_command(classes_root, verb).is_some_and(|v| names_us(&v))
+}
+
+/// A command or path of this app's program: a build's rustyfiles.exe, or Explorer Neo's published explorer_neo.exe in its
+/// ExplorerNeo folder (Stephen's patch: the switch never turned on for the published copy, whose path names neither).
+fn names_us(s: &str) -> bool {
+    let l = s.to_lowercase();
+    l.contains("rustyfiles") || l.contains("explorer_neo") || l.contains("explorerneo")
 }
 
 /// Our old archive verb overrides go (another app's own ones stay).
@@ -296,13 +303,13 @@ pub fn is_enabled(classes_root: &str) -> bool {
 
 /// The exe our `Directory\shell\open` command (or the older `Folder\shell\open` one) points at (None when not enabled).
 pub fn registered_exe(classes_root: &str) -> Option<std::path::PathBuf> {
-    let v = verb_command(classes_root, r"Directory\shell\open").filter(|c| c.to_lowercase().contains("rustyfiles")).or_else(|| verb_command(classes_root, LEGACY[0]))?;
+    let v = verb_command(classes_root, r"Directory\shell\open").filter(|c| names_us(c)).or_else(|| verb_command(classes_root, LEGACY[0]))?;
     let v = v.trim();
     let exe = match v.strip_prefix('"') {
         Some(rest) => rest.split('"').next()?,
         None => v.split(' ').next()?,
     };
-    exe.to_lowercase().contains("rustyfiles").then(|| exe.into())
+    names_us(exe).then(|| exe.into())
 }
 
 /// While we are the default, a registered exe that no longer exists (moved, rebuilt elsewhere,
@@ -504,5 +511,15 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 8); // bounded
         let _ = std::fs::remove_file(&log);
+    }
+}
+
+#[cfg(test)]
+mod neo_tests {
+    #[test]
+    fn the_published_program_is_ours() {
+        assert!(super::names_us(r#""C:\Users\u\AppData\Local\ExplorerNeo\current\explorer_neo.exe" "%1""#));
+        assert!(super::names_us(r"C:\x\rustyfiles.exe"));
+        assert!(!super::names_us(r"C:\Windows\explorer.exe"));
     }
 }
