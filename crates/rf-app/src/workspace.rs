@@ -7243,7 +7243,8 @@ impl Render for Workspace {
                 .child(action("coffee-no", t!("Bir daha gösterme"), 2))
         });
         // Taskbar title follows the active folder.
-        let title = format!("{} — rustyfiles", self.active_tab().read(cx).title(cx));
+        // (Stephen's patch: the app's name as the user reads it)
+        let title = format!("{} — {}", self.active_tab().read(cx).title(cx), crate::i18n::BRAND);
         if title != self.last_title {
             window.set_window_title(&title);
             self.last_title = title;

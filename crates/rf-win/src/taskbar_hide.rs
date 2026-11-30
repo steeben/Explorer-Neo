@@ -39,6 +39,8 @@ use windows::core::{BOOL, PCWSTR};
 
 /// The guard program's file name, next to the host's.
 pub const GUARD_FILE: &str = "rustyfiles-shellguard.exe";
+/// The guard's name in a published copy of Explorer Neo.
+pub const PUBLISHED_GUARD_FILE: &str = "explorer_neo_shellguard.exe";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Lets the guard leave the host's job object, if the job allows it: a job that is closed with kill-on-close (a launcher, a
 /// terminal, a tool that ends "everything it started") would otherwise end the guard together with the host, and then nobody is
@@ -98,7 +100,11 @@ pub struct Config {
 
 /// Where the guard is expected: next to the running program.
 pub fn guard_next_to_exe() -> PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(GUARD_FILE))).unwrap_or_else(|| PathBuf::from(GUARD_FILE))
+    // (Stephen's patch: a published copy ships it as explorer_neo_shellguard.exe)
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| [PUBLISHED_GUARD_FILE, GUARD_FILE].iter().map(|n| d.join(n)).find(|p| p.exists()).unwrap_or_else(|| d.join(GUARD_FILE))))
+        .unwrap_or_else(|| PathBuf::from(GUARD_FILE))
 }
 
 fn now_ms() -> u64 {

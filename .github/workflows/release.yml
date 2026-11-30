@@ -39,12 +39,16 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory publish | Out-Null
-          Copy-Item target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release/rustyfiles_dialog.dll, LICENSE publish
+          Copy-Item target/release/directlook.exe, LICENSE publish
+          Copy-Item target/release/rustyfiles-shellguard.exe publish/explorer_neo_shellguard.exe
+          Copy-Item target/release/rustyfiles_dialog.dll publish/explorer_neo_dialog.dll
           # (Stephen's patch: the published program is explorer_neo.exe; the app finds itself under either name)
           Copy-Item target/release/rustyfiles.exe publish/explorer_neo.exe
           New-Item -ItemType Directory publish-arm64 | Out-Null
           $a = 'target/aarch64-pc-windows-msvc/release'
-          Copy-Item "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles_dialog.dll", LICENSE publish-arm64
+          Copy-Item "$a/directlook.exe", LICENSE publish-arm64
+          Copy-Item "$a/rustyfiles-shellguard.exe" publish-arm64/explorer_neo_shellguard.exe
+          Copy-Item "$a/rustyfiles_dialog.dll" publish-arm64/explorer_neo_dialog.dll
           Copy-Item "$a/rustyfiles.exe" publish-arm64/explorer_neo.exe
       - name: Install vpk
         # same version as the velopack crate in crates/rf-app/Cargo.toml

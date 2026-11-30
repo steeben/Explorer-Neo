@@ -91,7 +91,7 @@ impl Report {
             shell_value_machine: nonempty(reg.string(Hive::LocalMachine, WINLOGON, "Shell")),
             override_shell_policy: reg.dword(Hive::LocalMachine, LOGON_POLICY, "OverrideShellProgram"),
             monitors,
-            guard_next_to_exe: exe_dir.is_some_and(|d| guard_exists(&d.join(GUARD_EXE))),
+            guard_next_to_exe: exe_dir.is_some_and(|d| guard_exists(&d.join(GUARD_EXE)) || guard_exists(&d.join(crate::taskbar_hide::PUBLISHED_GUARD_FILE))),
             settings_on: inputs.settings_on,
         }
     }

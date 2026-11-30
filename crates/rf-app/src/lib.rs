@@ -289,7 +289,8 @@ mod dialog_copy_tests {
 /// This build's copy of the dialog DLL under `root` (made when missing), with `rustyfiles-exe.txt` beside it.
 fn dialog_copy(root: &std::path::Path) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let src = exe.with_file_name(rf_win::dialog_reg::DLL_NAME);
+    // (Stephen's patch: a published copy ships it as explorer_neo_dialog.dll; the copy registered keeps the build's name)
+    let src = [rf_win::dialog_reg::PUBLISHED_DLL_NAME, rf_win::dialog_reg::DLL_NAME].iter().map(|n| exe.with_file_name(n)).find(|p| p.exists())?;
     let meta = std::fs::metadata(&src).ok()?;
     let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let dir = root.join(format!("{}-{:x}-{:x}", env!("CARGO_PKG_VERSION"), meta.len(), stamp));
