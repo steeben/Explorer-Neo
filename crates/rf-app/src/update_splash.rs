@@ -22,7 +22,7 @@ const ANIMATION: &[u8] = include_bytes!("../assets/splash.webp");
 const W: f32 = 520.;
 const H: f32 = 300.;
 /// The bar's colour, as Setup.exe's (`--splashProgressColor`).
-const ORANGE: u32 = 0xff6a1a;
+const ORANGE: u32 = 0x6366f1;
 const GIVE_UP: Duration = Duration::from_secs(120);
 
 struct Splash {

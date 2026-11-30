@@ -109,6 +109,8 @@ mod make_app_icon {
         let svg = std::fs::read(dir.join("rustyfiles.svg")).unwrap();
         std::fs::write(dir.join("rustyfiles.ico"), super::ico_of(&svg).unwrap()).unwrap();
         std::fs::write(dir.join("rustyfiles.png"), super::png_of(&svg, 256).unwrap()).unwrap();
+        // (a large one for the splash, `tools/splash/make_neo_splash.ps1`: in the temp folder, not kept)
+        std::fs::write(std::env::temp_dir().join("explorer-neo-icon-512.png"), super::png_of(&svg, 512).unwrap()).unwrap();
     }
 }
 
