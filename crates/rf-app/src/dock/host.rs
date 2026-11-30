@@ -362,7 +362,8 @@ impl Host {
             self.system.as_ref().and_then(|s| s.placement_area()).or_else(|| rf_win::dock::primary_monitor().map(|m| (m, m.work)))
         } else {
             let told: &[i32] = if self.hide_in_force { &dock.told_bands } else { &[] };
-            Some((dock.monitor, monitors::placement_area(dock.monitor.rect, dock.monitor.work, told)))
+            let placed = monitors::placement_area(dock.monitor.rect, dock.monitor.work, told);
+            Some((dock.monitor, rf_win::dock::home::secondary_area(dock.monitor.rect, dock.monitor.work, placed)))
         }
     }
 
@@ -1635,9 +1636,16 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
             .detach();
         }
     }
+    let main_display_before = rf_win::dock::home::chosen();
     fresh.apply_side_effects();
     let new = Prefs::of(&fresh);
     cx.set_global(fresh);
+    // (Stephen's patch: the main dock moved to another display: everything is placed again, as for a new primary monitor)
+    if rf_win::dock::home::chosen() != main_display_before {
+        rf_win::dock::system::wake_system();
+        // (after this update: moving the islands sends their windows' own move events, which need the app)
+        cx.defer(|cx| on_system_event(SystemEvent::LayoutChanged, cx));
+    }
     // the accent the user chose for rustyfiles is the dock's too: its colours are read again when it changed
     if let Some(env) = cx.try_global::<Env>()
         && env.accent != rf_win::accent::color()

@@ -123,8 +123,8 @@ pub fn pick(req: &Request, owner: HWND) -> Option<Response> {
     let name = format!(r"\\.\pipe\rustyfiles-pick-{}-{}", unsafe { GetCurrentProcessId() }, N.fetch_add(1, Ordering::Relaxed));
     // next to the DLL (a dev build), or where the sidecar file says (the registered copy)
     let dir = own_dir()?;
-    let exe = Some(dir.join("rustyfiles.exe"))
-        .filter(|p| p.exists())
+    // (Stephen's patch: a published copy's program is explorer_neo.exe)
+    let exe = ["explorer_neo.exe", "rustyfiles.exe"].iter().map(|n| dir.join(n)).find(|p| p.exists())
         .or_else(|| std::fs::read_to_string(dir.join("rustyfiles-exe.txt")).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.exists()));
     let Some(exe) = exe else {
         crate::log(&format!("pick: no rustyfiles.exe found from {}", dir.display()));

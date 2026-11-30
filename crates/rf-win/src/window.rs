@@ -376,3 +376,28 @@ pub fn exists(hwnd: isize) -> bool {
 pub fn foreground() -> isize {
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize }
 }
+
+/// Gives a window the icon at `index` of `file` (an .exe, .dll or .ico; `None`: this program's own), in the title bar, Alt+Tab and
+/// the taskbar (Stephen's patch: the Windows look shows File Explorer's own icon).
+pub fn set_icon_from(hwnd: isize, file: Option<&std::path::Path>, index: i32) {
+    use windows::Win32::UI::Shell::ExtractIconExW;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{HICON, ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON};
+    let own = std::env::current_exe().ok();
+    let Some(file) = file.or(own.as_deref()) else { return };
+    let w = crate::wide::wide(file);
+    let (mut big, mut small) = (HICON::default(), HICON::default());
+    let n = unsafe { ExtractIconExW(windows::core::PCWSTR(w.as_ptr()), index, Some(&mut big), Some(&mut small), 1) };
+    if n == 0 {
+        return;
+    }
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        if !big.is_invalid() {
+            SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize)));
+        }
+        if !small.is_invalid() {
+            SendMessageW(h, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize)));
+        }
+    }
+}

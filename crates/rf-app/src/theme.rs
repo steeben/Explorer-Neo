@@ -42,7 +42,7 @@ pub struct Palette {
     pub liquid: bool,
 }
 
-fn hex(c: u32) -> Hsla {
+pub(crate) fn hex(c: u32) -> Hsla {
     rgb(c).into()
 }
 
@@ -179,23 +179,58 @@ impl Palette {
             p.toolbar_bg = hex(0xFCFDFF);
             p.tab_active = hex(0xF8F8F8);
         }
-        if explorer_look && !p.dark && window.is_window_active() {
-            p.titlebar_bg = hex(0xCCDEEC);
-            p.tab_active = hex(0xF0F5F9);
+        // (Stephen's patch) the Windows look in the light theme: opaque surfaces whether the window is active or not, on any material.
+        // On Mica the sidebar and the bars were see-through, and Windows draws an inactive window's Mica as a flat grey: most of the
+        // window turned grey when another window was chosen, and stayed so. The tab strip is a light grey (white, the selected tab
+        // could hardly be told from the others), the selected tab the bars' white, open into them.
+        if explorer_look && !p.dark {
+            // (and paler in a window that is not the active one, so it is plain which window is)
+            p.titlebar_bg = if window.is_window_active() { hex(0xE0E0E0) } else { hex(0xF0F0F0) };
+            p.sidebar_bg = hex(0xFFFFFF);
+            p.content_bg = hex(0xFFFFFF);
+            p.address_bg = hex(0xFAFAFA);
+            p.toolbar_bg = hex(0xFAFAFA);
+            p.tab_active = hex(0xFAFAFA);
+            p.window_bg = hex(0xFFFFFF);
         }
-        // The Explorer look in the light theme keeps the title and tab strip on the material, as Explorer itself does (Mica, or Mica
-        // Alt tinted by the wallpaper): its fixed greys covered the material, and the window looked solid whatever was chosen (issue
-        // 390; the dark theme's strip was see-through already). Where there is no material, or "Solid" is chosen, the greys stay.
-        if explorer_look && !p.dark && crate::settings::materials_available() && !crate::settings::solid_backdrop() {
-            p.titlebar_bg.a = 0.0;
-            // ... and the rest of the window too, as the dark theme's does: the sidebar on the material, the content on the light
-            // theme's translucent layer, the bars in their own tones but see-through. Opaque white, the chosen material showed in
-            // the title strip only (issue 390, Hypixice on 1.0.2).
-            let light = Self::light();
-            p.sidebar_bg = light.sidebar_bg;
-            p.content_bg = light.content_bg;
-            p.address_bg.a = 0.55;
-            p.toolbar_bg.a = 0.55;
+        // (Stephen's patch) the Windows look in the dark: the tab strip black, the address row and the command bar one grey, and the
+        // selected tab that grey too, so that it runs on into the row under it
+        if explorer_look && p.dark && crate::settings::theme_override() != crate::settings::ThemePref::Black {
+            // (not pure black: a colour theme shows on it; lighter in a window that is not the active one)
+            p.titlebar_bg = strip_base(true, window.is_window_active());
+            p.address_bg = hex(0x202020);
+            p.toolbar_bg = hex(0x202020);
+            p.tab_active = hex(0x202020);
+        }
+        // (Stephen's patch) the Acrylic backdrop: each part's own colour over it as the Backdrop lab set it, the file list lighter than
+        // the sidebar and the bars, and the whole window as dark as chosen (Windows' Acrylic alone was too bright)
+        if crate::settings::acrylic_backdrop() && !crate::settings::solid_backdrop() && crate::settings::theme_override() != crate::settings::ThemePref::Black {
+            let a = |v: u8| f32::from(v) / 100.0;
+            let base = if p.dark { hex(0x1C1C1C) } else { hex(0xF6F6F6) };
+            if let Some(v) = crate::settings::acrylic_area("window") {
+                p.window_bg = Hsla { a: a(v), ..if p.dark { hex(0x000000) } else { hex(0xFFFFFF) } };
+            }
+            if let Some(v) = crate::settings::acrylic_area("list") {
+                p.content_bg = Hsla { a: a(v), ..base };
+            }
+            if let Some(v) = crate::settings::acrylic_area("sidebar") {
+                p.sidebar_bg = Hsla { a: a(v), ..base };
+            }
+            if let Some(v) = crate::settings::acrylic_area("tabs") {
+                p.titlebar_bg = Hsla { a: a(v), ..strip_base(p.dark, window.is_window_active()) };
+            }
+            if let Some(v) = crate::settings::acrylic_area("address") {
+                p.address_bg = Hsla { a: a(v), ..base };
+            }
+            if let Some(v) = crate::settings::acrylic_area("commandbar") {
+                p.toolbar_bg = Hsla { a: a(v), ..base };
+            }
+            if let Some(v) = crate::settings::acrylic_area("bars") {
+                p.bar_bg = Hsla { a: a(v), ..base };
+            }
+            if explorer_look {
+                p.tab_active = p.address_bg;
+            }
         }
         if crate::settings::solid_backdrop() {
             // "Solid" material: Windows 11's plain window color instead of Mica
@@ -218,10 +253,40 @@ impl Palette {
             if explorer_look {
                 p.titlebar_bg.a = 0.0;
                 p.sidebar_bg.a = 0.0;
-                p.address_bg = Hsla { a: glass_bar_wash(crate::settings::hg_surface()), ..p.card_bg };
-                p.toolbar_bg = Hsla { a: glass_bar_wash(crate::settings::hg_surface()), ..p.card_bg };
+                p.tab_active = hexa(0xFFFFFF, 0.06);
+                // (Stephen's patch: the address row and the command bar as the file list is, over the glass: a grey of their own
+                // stood apart from the rest of the window and from the selected tab)
+                p.address_bg = p.content_bg;
+                p.toolbar_bg = p.content_bg;
             }
             p.bar_bg = Hsla { a: glass_bar_wash(crate::settings::hg_surface()), ..p.card_bg };
+            // (Stephen's patch) the Glass lab's own wash for each part of the window, where it set one
+            let a = |v: u8| f32::from(v) / 100.0;
+            if let Some(v) = crate::settings::glass_area("window") {
+                p.window_bg.a = a(v);
+            }
+            if let Some(v) = crate::settings::glass_area("list") {
+                p.content_bg.a = a(v);
+            }
+            if let Some(v) = crate::settings::glass_area("sidebar") {
+                p.sidebar_bg = Hsla { a: a(v), ..p.card_bg };
+            }
+            if let Some(v) = crate::settings::glass_area("tabs") {
+                p.titlebar_bg = Hsla { a: a(v), ..p.card_bg };
+            }
+            if let Some(v) = crate::settings::glass_area("address") {
+                p.address_bg = Hsla { a: a(v), ..p.card_bg };
+            }
+            if let Some(v) = crate::settings::glass_area("commandbar") {
+                p.toolbar_bg = Hsla { a: a(v), ..p.card_bg };
+            }
+            if let Some(v) = crate::settings::glass_area("bars") {
+                p.bar_bg = Hsla { a: a(v), ..p.card_bg };
+            }
+            // (the selected tab is the address row's own surface, and runs on into it)
+            if explorer_look {
+                p.tab_active = p.address_bg;
+            }
         }
         p
     }
@@ -266,6 +331,48 @@ pub fn popup_material(liquid: bool) -> WindowBackgroundAppearance {
 
 /// What a popup paints behind its content on a Windows that gives it no Acrylic: the plain colour Windows 11 itself uses for a
 /// flyout without transparency. `None` where the Acrylic is the surface and the popup paints nothing.
+/// Stephen's patch: with the main windows on Acrylic, the two washes the file list has over it (the window's darkness, the list's own
+/// colour), for a popup that should look as the file list does. `None` for each one that is not set, or when the backdrop is another.
+/// Stephen's patch: the tab strip's colour in the Windows look: near black (near white in the light theme) in the active window, a
+/// step toward grey in one that is not.
+fn strip_base(dark: bool, active: bool) -> Hsla {
+    match (dark, active) {
+        (true, true) => hex(0x0D0D0D),
+        (true, false) => hex(0x191919),
+        (false, true) => hex(0xE0E0E0),
+        (false, false) => hex(0xF0F0F0),
+    }
+}
+
+pub fn acrylic_layers(p: &Palette) -> (Option<Hsla>, Option<Hsla>) {
+    if !crate::settings::acrylic_backdrop() || crate::settings::theme_override() == crate::settings::ThemePref::Black {
+        return (None, None);
+    }
+    let a = |v: u8| f32::from(v) / 100.0;
+    let window = crate::settings::acrylic_area("window").map(|v| Hsla { a: a(v), ..if p.dark { hex(0x000000) } else { hex(0xFFFFFF) } });
+    let list = crate::settings::acrylic_area("list").map(|v| Hsla { a: a(v), ..if p.dark { hex(0x1C1C1C) } else { hex(0xF6F6F6) } });
+    (window, list)
+}
+
+/// Stephen's patch: whether popups take the main windows' custom Acrylic (the backdrop is Acrylic and the lab's washes are set).
+pub fn popups_follow_acrylic() -> bool {
+    crate::settings::acrylic_backdrop() && crate::settings::theme_override() != crate::settings::ThemePref::Black && crate::settings::materials_available()
+}
+
+/// The element with the custom Acrylic's two washes behind its content (the window's darkness, the list's colour), as the file list has.
+pub fn with_acrylic_layers(p: &Palette, d: gpui_kit::Div) -> gpui_kit::Div {
+    use gpui_kit::{ParentElement, Styled};
+    let (window, list) = acrylic_layers(p);
+    let d = match window {
+        Some(w) => d.bg(w),
+        None => d,
+    };
+    match list {
+        Some(l) => d.relative().child(gpui_kit::div().absolute().inset_0().bg(l)),
+        None => d,
+    }
+}
+
 pub fn popup_fill(p: &Palette) -> Option<Hsla> {
     (!crate::settings::materials_available()).then(|| if p.dark { hex(0x2C2C2C) } else { hex(0xF9F9F9) })
 }
@@ -354,6 +461,12 @@ pub const TITLEBAR_H: Pixels = px(40.);
 /// The file manager window's tab row: [`TITLEBAR_H`], or 32 with "Compact window" (the tabs are 28 high and stand at its bottom).
 pub fn titlebar_h() -> Pixels {
     if crate::settings::compact_window() { px(32.) } else { TITLEBAR_H }
+}
+
+/// Stephen's patch: the selected tab runs on into the address row (the Windows look, light or dark, not over glass): the tabs stand on
+/// the strip's bottom and are open there.
+pub fn joined_tabs(p: &Palette) -> bool {
+    crate::settings::windows_file_explorer_theme() && (p.titlebar_bg.a >= 1.0 || p.liquid || crate::settings::acrylic_backdrop())
 }
 
 /// The address bar's row (`explorer`: the Windows File Explorer look, which keeps its own).

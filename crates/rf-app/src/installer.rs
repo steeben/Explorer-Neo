@@ -10,9 +10,10 @@ use std::time::Duration;
 use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
-/// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
-pub const APP_ID: &str = "velopack.rustyfiles";
+/// Stephen's patch: Explorer Neo's own releases (its updates come from there).
+pub const REPO: &str = "https://github.com/steeben/Explorer-Neo";
+/// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>"; Explorer Neo's pack id is ExplorerNeo).
+pub const APP_ID: &str = "velopack.ExplorerNeo";
 
 /// Whether a process started with this first argument may apply a waiting update as it starts. Velopack does that before any code
 /// of ours runs, and it ends every running rustyfiles process to do it.
@@ -52,6 +53,9 @@ fn after_install_or_update() {
     if rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES) {
         let _ = rf_win::default_fm::enable(&me.display().to_string(), rf_win::default_fm::CLASSES);
     }
+    if rf_win::default_fm::win_e_enabled(rf_win::default_fm::CLASSES) {
+        let _ = rf_win::default_fm::enable_win_e(&me.display().to_string(), rf_win::default_fm::CLASSES);
+    }
     if rf_win::dialogs::starts_with_windows_as("DirectLook") {
         let _ = rf_win::dialogs::set_start_with_windows_as("DirectLook", &me.with_file_name("directlook.exe"), &["--background"], true);
     }
@@ -77,6 +81,7 @@ fn before_uninstall() {
     if rf_win::default_fm::is_enabled(classes) {
         let _ = rf_win::default_fm::disable(classes);
     }
+    let _ = rf_win::default_fm::disable_win_e(classes);
     let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
     let none = Path::new("");
     let _ = rf_win::dialogs::set_start_with_windows_as("DirectLook", none, &[], false);

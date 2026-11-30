@@ -704,10 +704,13 @@ pub struct FolderView {
     pub(crate) lens_owner: bool,
     /// (library file, default save folder) of the library being shown (paste/new item target).
     pub(crate) library_save: Option<(PathBuf, PathBuf)>,
-    places: Entity<Places>,
+    pub(crate) places: Entity<Places>,
     pub(crate) images: Entity<ImageCache>,
     pub view_mode: ViewMode,
     grid_cols: usize,
+    /// Stephen's patch: how much the tiles are widened (and their pictures enlarged) to fill the row, as Explorer spreads its icons:
+    /// 1.0 up to just before one more column fits.
+    grid_stretch: f32,
     /// Rows per column of the List filled column by column (issue 170), as drawn last; 0 when the folder is not shown so.
     list_rows: usize,
     /// The last frame showed an unfinished download's file (`.hdpart`) with its progress: the next one is drawn soon after.
@@ -719,6 +722,8 @@ pub struct FolderView {
     list_widths: Option<(u64, Vec<f32>)>,
     /// Index into GRID_SIZES.
     grid_size: u8,
+    /// Stephen's patch: the Gallery shows one folder of its collection only (the Collection menu), `None` for all of them.
+    pub(crate) gallery_source: Option<PathBuf>,
     /// Index into ROW_SIZES (Details row height), the "Size" slider in Details.
     row_size: u8,
     /// Column resize in progress: (column, mouse x at start, width at start), live widths.
@@ -856,6 +861,26 @@ pub struct FolderView {
     first_click: Option<FirstClick>,
     /// Counts the listings shown (every `load`): a click belongs to the listing it was made in.
     load_serial: u64,
+    /// Stephen's patch: the folder the list showed when it last loaded (another one is a navigation), a navigation whose rows have
+    /// not been drawn yet, and the entrance of the rows that are (`crate::motion::ListEntrance`).
+    nav_last: Option<Location>,
+    nav_pending: bool,
+    nav_in: Option<crate::motion::ListEntrance>,
+    /// Stephen's patch: the grid's motion. Where each tile stood (row, column) when it was last drawn, the tiles sliding from where
+    /// they stood to where they stand now, the column count of the last frame, until when a change of place is shown as a slide (a
+    /// delete), the tiles breaking apart after a delete, the tiles that broke apart and stay out of sight until the listing drops
+    /// them, and the task that draws all this.
+    tile_cells: std::collections::HashMap<u64, (f32, usize, Instant)>,
+    tile_slide: std::collections::HashMap<u64, TileSlide>,
+    tile_cols: usize,
+    slide_armed: Option<Instant>,
+    dying: Vec<Dying>,
+    dissolved: std::collections::HashMap<u64, Dissolved>,
+    /// Every item the grid has (by `tile_key`) once a listing is complete, and how many there were: an item that comes after it (a new
+    /// file, a paste) grows in from its middle once the others made room (`born`, when it came).
+    known_keys: Option<(std::collections::HashSet<u64>, usize)>,
+    born: std::collections::HashMap<u64, Instant>,
+    motion_ticker: Option<Task<()>>,
     /// Entries of an in-flight background refresh (swapped in atomically when complete).
     soft_pending: Option<Vec<Entry>>,
     /// When Space opened Quick Look (a long press closes it again on release).
@@ -991,12 +1016,14 @@ impl FolderView {
                 crate::settings::DefaultView::Columns => ViewMode::Columns,
             },
             grid_cols: 1,
+            grid_stretch: 1.0,
             list_rows: 0,
             parts_shown: std::cell::Cell::new(false),
             part_tick: false,
             list_cols: Vec::new(),
             list_widths: None,
             grid_size: DEFAULT_GRID_SIZE,
+            gallery_source: None,
             row_size: DEFAULT_ROW_SIZE,
             col_drag: None,
             grid_units: Default::default(),
@@ -1081,6 +1108,18 @@ impl FolderView {
             center_reselect: false,
             first_click: None,
             load_serial: 0,
+            nav_last: None,
+            nav_pending: false,
+            tile_cells: Default::default(),
+            tile_slide: Default::default(),
+            tile_cols: 0,
+            slide_armed: None,
+            dying: Vec::new(),
+            dissolved: Default::default(),
+            known_keys: None,
+            born: Default::default(),
+            motion_ticker: None,
+            nav_in: None,
             soft_pending: None,
             space_hold: None,
             soft_started: Instant::now(),
@@ -1196,6 +1235,36 @@ impl FolderView {
             self.recycle = None; // fresh listing each visit
         }
         self.history.navigate(to);
+        self.filter.query.clear();
+        self.load(cx);
+    }
+
+    /// Stephen's patch: the search box's search as it is typed: `query` in `root` and its subfolders, one entry of the history however
+    /// often it changes. An empty query goes back to the folder.
+    pub fn live_search(&mut self, root: PathBuf, query: String, cx: &mut Context<Self>) {
+        let searching = matches!(self.location(), Location::Search { .. });
+        if query.trim().is_empty() {
+            if searching {
+                let folder = if root.as_os_str().is_empty() { Location::Home } else { Location::Path(root) };
+                if self.history.back_entries().next() == Some(&folder) {
+                    self.history.back();
+                } else {
+                    self.history.replace(folder);
+                }
+                self.load(cx);
+            }
+            return;
+        }
+        let to = Location::Search { root, query };
+        if self.location() == &to {
+            return;
+        }
+        if searching {
+            self.history.replace(to);
+        } else {
+            self.remember_scroll();
+            self.history.navigate(to);
+        }
         self.filter.query.clear();
         self.load(cx);
     }
@@ -1331,7 +1400,7 @@ impl FolderView {
             let overlay = self.overlay_of(ei, px(16.), cx);
             let e = &self.entries[ei as usize];
             let is_dir = e.is_dir();
-            let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
+            let dim = e.is_hidden() || (e.is_cloud_placeholder() && cx.global::<crate::settings::Settings>().dim_cloud_files) || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
             let tip_entry = e.clone();
             let tip_path = self.path_of(ei);
             let tip_folder_size = tip_path.as_ref().and_then(|path| self.known_folder_size(path, on_disk));
@@ -1673,6 +1742,21 @@ impl FolderView {
     fn load(&mut self, cx: &mut Context<Self>) {
         // (another listing: a click made before it is not the first click of a double click in it)
         self.load_serial += 1;
+        // (Stephen's patch: another folder than the last one, by any way: its rows drop in when they are drawn; a refresh of the same
+        // folder does not. An entrance under way stops here, and the next one starts from its first frame.)
+        let same_search = matches!((self.nav_last.as_ref(), self.location()), (Some(Location::Search { root: a, .. }), Location::Search { root: b, .. }) if a == b);
+        if !same_search && self.nav_last.as_ref() != Some(self.location()) {
+            self.nav_last = Some(self.location().clone());
+            self.nav_pending = crate::motion::enabled();
+            self.nav_in = None;
+            // (another folder: nothing slides in from where tiles of the last one stood)
+            self.tile_cells.clear();
+            self.tile_slide.clear();
+            self.dying.clear();
+            self.dissolved.clear();
+            self.known_keys = None;
+            self.born.clear();
+        }
         // every folder landed on (navigating, Back/Forward, a refresh) is remembered for the palette's folder search
         crate::folder_history::record(self.location());
         self.apply_folder_layout(cx);
@@ -1846,6 +1930,8 @@ impl FolderView {
             let generation = self.generation;
             let cancel = self.cancel.clone();
             let (tx, mut rx) = mpsc::unbounded::<Msg>();
+            let gallery = crate::places::is_gallery(self.location());
+            let gallery_source = self.gallery_source.clone();
             std::thread::Builder::new()
                 .name("rf-library".into())
                 .spawn(move || {
@@ -1855,6 +1941,53 @@ impl FolderView {
                     };
                     let mut total = 0usize;
                     let mut last_err = None;
+                    // (Stephen's patch) the Gallery: the pictures and videos of the library's folders and of the folders in them
+                    if gallery {
+                        let roots: Vec<PathBuf> = match &gallery_source {
+                            Some(only) => lib.folders.iter().filter(|f| f.as_os_str().eq_ignore_ascii_case(only.as_os_str())).cloned().collect(),
+                            None => lib.folders.clone(),
+                        };
+                        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        let mut queue: std::collections::VecDeque<(PathBuf, u8)> = roots.into_iter().map(|r| (r, 0)).collect();
+                        while let Some((dir, depth)) = queue.pop_front() {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            // (a folder of the collection inside another one is walked once)
+                            if !seen.insert(dir.to_string_lossy().to_lowercase()) {
+                                continue;
+                            }
+                            let parent: Arc<std::path::Path> = dir.as_path().into();
+                            let mut subs: Vec<PathBuf> = Vec::new();
+                            let r = rf_win::list_dir(&dir, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
+                                let mut media = Vec::new();
+                                for e in b {
+                                    if e.kind == rf_core::EntryKind::Dir {
+                                        // (not hidden or system folders, not links: thumbnails' own folders, loops)
+                                        if depth < 8 && e.attrs & 0x6 == 0 && !e.link {
+                                            subs.push(dir.join(&*e.name));
+                                        }
+                                    } else if crate::places::is_gallery_media(&e.ext) {
+                                        media.push(e);
+                                    }
+                                }
+                                if !media.is_empty() {
+                                    total += media.len();
+                                    let ps = vec![parent.clone(); media.len()];
+                                    let _ = tx.unbounded_send(Msg::Hits(media, ps));
+                                }
+                            });
+                            if let Err(e) = r
+                                && depth == 0
+                            {
+                                last_err = Some(e.to_string());
+                            }
+                            queue.extend(subs.into_iter().map(|s| (s, depth + 1)));
+                        }
+                        let res = if total == 0 { last_err.map_or(Ok(0), Err) } else { Ok(total) };
+                        let _ = tx.unbounded_send(Msg::Done(res));
+                        return;
+                    }
                     for dir in &lib.folders {
                         let parent: Arc<std::path::Path> = dir.as_path().into();
                         let r = rf_win::list_dir(dir, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
@@ -2023,6 +2156,7 @@ impl FolderView {
         } else if let Location::Search { root, query } = self.location().clone() {
             let include_hidden = self.filter.show_hidden;
             let use_index = cx.global::<crate::settings::Settings>().search_index;
+            let use_everything = cx.global::<crate::settings::Settings>().use_everything;
             // "tag:Kırmızı" / "etiket:kırmızı": tagged items under this folder (Files' tag: query)
             let tag_paths: Option<Vec<PathBuf>> = {
                 let lower = rf_core::entry::fold_case(&query);
@@ -2075,6 +2209,21 @@ impl FolderView {
                     let _ = tx.unbounded_send(Msg::Stage(SearchStage::Index));
                     // No folder (a search started on Home, issue 377): every drive our name index covers, and only that (there is no
                     // folder to ask Windows' search about or to walk).
+                    // (Stephen's patch: a running Everything, when the user asked for it, in place of our name index)
+                    let by_everything = if use_everything {
+                        let r = (!root.as_os_str().is_empty()).then_some(root.as_path());
+                        rf_win::everything::search(&query, r, include_hidden, 50_000)
+                    } else {
+                        None
+                    };
+                    if root.as_os_str().is_empty()
+                        && let Some(paths) = &by_everything
+                    {
+                        let n = send_index_hits(paths, &tx, &cancel);
+                        log::info!("search: \"{query}\" through Everything, everywhere: {n} hits in {:?}", t_index.elapsed());
+                        let _ = tx.unbounded_send(Msg::Done(Ok(n)));
+                        return;
+                    }
                     if root.as_os_str().is_empty() {
                         let mut paths = Vec::new();
                         for (drive, state, _, _) in rf_win::indexer::status() {
@@ -2091,7 +2240,7 @@ impl FolderView {
                     }
                     // (Windows Search gave up on: the walk keeps saying so)
                     let mut windows_silent = false;
-                    if let Some(paths) = rf_win::indexer::search(&own, &root, include_hidden, 50_000) {
+                    if let Some(paths) = by_everything.or_else(|| rf_win::indexer::search(&own, &root, include_hidden, 50_000)) {
                         let looked_up = t_index.elapsed();
                         found = send_index_hits(&paths, &tx, &cancel);
                         log::info!("search: the index answered \"{query}\" in {} with {} hits ({looked_up:?} to find, {:?} with details)", root.display(), found, t_index.elapsed());
@@ -2737,6 +2886,11 @@ impl FolderView {
     /// Per-folder memory: the user changed the view, sort or grouping of this folder.
     fn remember_layout(&mut self, cx: &mut Context<Self>) {
         self.adaptive_pending = false;
+        if crate::places::is_gallery(self.location()) {
+            let l = self.layout_now();
+            crate::layouts::set(std::path::Path::new(GALLERY_LAYOUT), l, cx);
+            return;
+        }
         // "the same layout in all folders": one layout, kept for every new tab and the next start (Threads report: the size went back
         // to the second step after a restart; nothing was saved at all)
         if cx.global::<crate::settings::Settings>().sync_layout {
@@ -2788,6 +2942,21 @@ impl FolderView {
     fn apply_folder_layout_inner(&mut self, cx: &mut Context<Self>) {
         let s = cx.global::<crate::settings::Settings>().clone();
         let first = !std::mem::replace(&mut self.layout_seeded, true);
+        // (Stephen's patch) the Gallery: large pictures, the newest first, unless it was laid out otherwise the last time
+        if crate::places::is_gallery(self.location()) {
+            let l = crate::layouts::get(std::path::Path::new(GALLERY_LAYOUT), cx).unwrap_or(crate::layouts::FolderLayout {
+                view: 1,
+                sort: rf_core::SortKey::Modified,
+                desc: true,
+                dirs_first: false,
+                files_first: false,
+                row_size: DEFAULT_ROW_SIZE,
+                grid_size: 3,
+                group: 0,
+            });
+            self.apply_layout_values(l, false, cx);
+            return;
+        }
         if s.sync_layout {
             // the tab keeps its own from folder to folder; a new tab (and every tab at a start) begins with the shared one
             if first && let Some(l) = crate::layouts::get(std::path::Path::new(SHARED_LAYOUT), cx) {
@@ -3141,16 +3310,30 @@ impl FolderView {
         cx.notify();
     }
 
-    fn grid_tile_w(&self) -> Pixels {
+    /// The tile's width before it is widened to fill the row (see `grid_stretch`).
+    fn grid_base_tile_w(&self) -> Pixels {
         match self.grid_style {
             GridStyle::Tiles => px(GRID_SIZES[self.grid_size as usize].0),
             GridStyle::Cards => px(300.),
             GridStyle::List => px(240.),
         }
     }
+
+    /// Icons only grow in the plain tiles (cards and the list keep their size).
+    fn grid_grow(&self) -> f32 {
+        if self.grid_style == GridStyle::Tiles { self.grid_stretch } else { 1.0 }
+    }
+
+    fn grid_tile_w(&self) -> Pixels {
+        match self.grid_style {
+            GridStyle::Tiles => px(GRID_SIZES[self.grid_size as usize].0 * self.grid_stretch),
+            GridStyle::Cards => px(300.),
+            GridStyle::List => px(240.),
+        }
+    }
     fn grid_row_h(&self) -> Pixels {
         match self.grid_style {
-            GridStyle::Tiles => px(GRID_SIZES[self.grid_size as usize].1 - if crate::settings::compact_items() { COMPACT_TILE_SAVE } else { 0. }),
+            GridStyle::Tiles => px((GRID_SIZES[self.grid_size as usize].1 - if crate::settings::compact_items() { COMPACT_TILE_SAVE } else { 0. }) * self.grid_stretch),
             GridStyle::Cards => px(CARD_ROW_H),
             GridStyle::List => px(32.),
         }
@@ -3402,19 +3585,76 @@ impl FolderView {
         let (tile_w, row_h, thumb_px) = (self.grid_tile_w(), self.grid_row_h(), self.grid_thumb_px());
         let style = self.grid_style;
         let visual_px = match style {
-            GridStyle::Tiles => px(thumb_px as f32 * TILE_VISUAL),
+            GridStyle::Tiles => px(thumb_px as f32 * TILE_VISUAL * self.grid_grow()),
             GridStyle::Cards => px(60.),
             GridStyle::List => px(20.),
         };
         // the picture is asked for at the screen's pixels: at 150 % and more the tile shows more pixels than the size step's own,
         // and a folder (Windows' own picture of it) came out blurred (issue 253)
-        let thumb_px = picture_px(thumb_px, visual_px, window.scale_factor());
+        // (Stephen's patch: the picture is asked for at the size of the most the tile can grow, a size that does not change while the
+        // window is resized; asked for at every new width, each tile showed the app's own picture until Windows' came, and flickered)
+        let ask_px = match style {
+            GridStyle::Tiles => px(self.grid_thumb_px() as f32 * TILE_VISUAL * 1.5),
+            _ => visual_px,
+        };
+        let thumb_px = picture_px(thumb_px, ask_px, window.scale_factor());
         let show_ext = cx.global::<crate::settings::Settings>().show_extensions;
         let renamed = self.renamed.clone();
         let mut out = Vec::with_capacity(range.len());
         let units = self.grid_grouped().then(|| self.grid_units_now());
         let (_, slice_h) = self.grid_slices();
         let g = GridCellCtx { hover_select, p, tile_w, row_h, thumb_px, style, visual_px, show_ext, renamed };
+        let grid_rows = units.as_ref().map_or_else(|| self.visible.len().div_ceil(cols), |u| u.0.len());
+        let entrance = self.nav_entrance(&range, grid_rows, window);
+        // (Stephen's patch) the grid's motion: a tile whose place changed since it was last drawn slides there, when the columns changed
+        // (the window was resized) or something was deleted; the deleted tiles break apart where they stood first
+        let now = Instant::now();
+        // (also in the grouped grid, whose rows are slices: a tile's place is its row's top in the list and its column)
+        let motion = crate::motion::enabled();
+        let line_h = if units.is_some() { f32::from(slice_h) } else { f32::from(row_h) };
+        // (a change of the column count arms it where the count is worked out, in `render`: here the list asks for its first row alone
+        // first, to measure it, and a change seen there was over before the rows on the screen were asked for: one tile moved)
+        let mut armed = motion && self.slide_armed.is_some_and(|t| now < t);
+        let slot_x = f32::from(tile_w + GRID_GAP);
+        // the last row of tiles drawn: the pieces of deleted tiles are drawn in it, over everything above (its place in `out`, the
+        // row, its slice, its top)
+        let mut last_row: Option<(usize, Div, Option<usize>, f32)> = None;
+        self.dying.retain(|d| now.duration_since(d.start) < DISSOLVE);
+        self.dissolved.retain(|_, d| now.duration_since(d.at) < DISSOLVED_HIDDEN);
+        // (a deleted item that the listing dropped is gone: one of its name that comes again, pasted back, is a new one and is shown)
+        let gone: Vec<u64> = self.dissolved.iter().filter(|(k, d)| !d.gone && self.entries.get(d.ei as usize).is_none_or(|_| self.tile_key(d.ei) != **k)).map(|(k, _)| *k).collect();
+        for k in gone {
+            if let Some(d) = self.dissolved.get_mut(&k) {
+                d.gone = true;
+            }
+        }
+        // new items: what the complete listing did not have before grows in where it lands, and the others slide aside first
+        if motion && !self.loading {
+            // (of the listing, not of what the filter shows: an item the filter lets through again is no new one)
+            let n = self.entries.len();
+            let changed = self.known_keys.as_ref().is_none_or(|(_, len)| *len != n);
+            if changed {
+                let keys: std::collections::HashSet<u64> = (0..n as u32).map(|ei| self.tile_key(ei)).collect();
+                if let Some((before, _)) = &self.known_keys {
+                    let mut any = false;
+                    for k in keys.iter().filter(|k| !before.contains(k)) {
+                        self.born.insert(*k, now);
+                        any = true;
+                    }
+                    if any {
+                        self.slide_armed = Some(now + std::time::Duration::from_millis(600));
+                        armed = true;
+                    }
+                }
+                self.known_keys = Some((keys, n));
+            }
+        } else if self.loading {
+            self.known_keys = None;
+        }
+        self.born.retain(|_, at| now.duration_since(*at) < SLIDE + GROW);
+        // (the others wait until the broken tiles are gone, then slide into the room)
+        let wait = self.dying.iter().map(|d| DISSOLVE.saturating_sub(now.duration_since(d.start))).max().unwrap_or_default();
+        let mut animating = !self.dying.is_empty();
         // the row of tiles (by its first tile) that the lines above have drawn already
         let mut drawn = None;
         for row in range {
@@ -3461,17 +3701,154 @@ impl FolderView {
                 continue;
             }
             drawn = Some(start);
-            let mut r = h_flex().w_full().h(self.grid_row_h()).gap(GRID_GAP).items_start();
+            let row_y = (row - part.unwrap_or(0)) as f32 * line_h;
+            let mut r = h_flex().w_full().h(self.grid_row_h()).gap(GRID_GAP).items_start().relative();
             for c in 0..len {
-                let Some(cell) = self.grid_cell(start + c, part, &g, window, cx) else { break };
+                let key = self.visible.get(start + c).map(|&ei| self.tile_key(ei));
+                let Some(mut cell) = self.grid_cell(start + c, part, &g, window, cx) else { break };
+                if let Some(key) = key {
+                    let was = self.tile_cells.insert(key, (row_y, c, now));
+                    // (a tile last drawn a moment ago somewhere else: from there; one scrolled away long ago comes as it is)
+                    if let Some((y0, c0, seen)) = was
+                        && armed
+                        && ((y0 - row_y).abs() > 0.5 || c0 != c)
+                        && now.duration_since(seen) < std::time::Duration::from_millis(400)
+                    {
+                        let (cx0, cy0) = self.tile_slide.get(&key).map_or((0., 0.), |s| s.offset(now));
+                        let from = (cx0 + (c0 as f32 - c as f32) * slot_x, cy0 + (y0 - row_y));
+                        self.tile_slide.insert(key, TileSlide { from, start: now, wait });
+                    }
+                    if let Some(s) = self.tile_slide.get(&key).copied() {
+                        let (dx, dy) = s.offset(now);
+                        if s.done(now) {
+                            self.tile_slide.remove(&key);
+                        } else {
+                            animating = true;
+                            cell = cell.relative().left(px(dx)).top(px(dy));
+                        }
+                    }
+                    if let Some(at) = self.born.get(&key).copied() {
+                        let t = (now.saturating_duration_since(at + SLIDE).as_secs_f32() / GROW.as_secs_f32()).clamp(0., 1.);
+                        if t < 1. {
+                            animating = true;
+                            // (shown from its middle out: a box that grows over it, the tile staying where it is under the box)
+                            let e = crate::motion::ease_enter(t);
+                            let (w, h) = (f32::from(tile_w), f32::from(row_h) - 4.);
+                            let (ox, oy) = ((1. - e) * w / 2., (1. - e) * h / 2.);
+                            r = r.child(
+                                div().relative().flex_shrink_0().w(tile_w).h(row_h - px(4.)).child(
+                                    div()
+                                        .absolute()
+                                        .left(px(ox))
+                                        .top(px(oy))
+                                        .w(px(w * e))
+                                        .h(px(h * e))
+                                        .overflow_hidden()
+                                        .rounded(theme::RADIUS)
+                                        .opacity(0.3 + 0.7 * e)
+                                        .child(cell.absolute().left(px(-ox)).top(px(-oy))),
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                }
                 r = r.child(cell);
             }
-            match part {
-                None => out.push(r.into_any_element()),
-                Some(part) => out.push(div().w_full().h(slice_h).child(div().relative().top(-(slice_h * part as f32)).w_full().child(r)).into_any_element()),
+
+            // (a folder just navigated to: the row of tiles drops in, all its tiles together)
+            let r = match entrance.and_then(|e| e.row(row)) {
+                Some((o, dy)) => r.relative().top(px(dy)).opacity(o),
+                None => r,
+            };
+            // (held back: the last one gets the pieces of the deleted tiles)
+            if let Some((ix, prev, prev_part, _)) = last_row.take() {
+                out[ix] = finish_grid_row(prev, prev_part, slice_h);
             }
+            out.push(div().into_any_element());
+            last_row = Some((out.len() - 1, r, part, row_y));
+        }
+        if let Some((ix, mut r, part, row_y)) = last_row.take() {
+            // the tiles breaking apart, where they stood (the listing may have dropped them already), over the rows drawn
+            if motion {
+                for d in &self.dying {
+                    r = r.child(dissolve_ghost(d, now, slot_x, d.y - row_y, tile_w, row_h, visual_px, style));
+                }
+            }
+            out[ix] = finish_grid_row(r, part, slice_h);
+        }
+        if animating {
+            crate::motion::drive(&mut self.motion_ticker, SLIDE + wait, cx);
         }
         out
+    }
+
+    /// Stephen's patch: a tile's identity across listings (its folder and its name).
+    fn tile_key(&self, ei: u32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(d) = self.parent_of(ei) {
+            d.to_string_lossy().to_lowercase().hash(&mut h);
+        }
+        if let Some(e) = self.entries.get(ei as usize) {
+            e.name.to_lowercase().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn path_key(path: &std::path::Path) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(d) = path.parent() {
+            d.to_string_lossy().to_lowercase().hash(&mut h);
+        }
+        path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default().hash(&mut h);
+        h.finish()
+    }
+
+    /// Stephen's patch: `paths` are being deleted: their tiles in the grid break apart where they stand, and the others slide into
+    /// the room once they are gone.
+    pub(crate) fn begin_dissolve(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if self.view_mode != ViewMode::Grid || !crate::motion::enabled() {
+            return;
+        }
+        let now = Instant::now();
+        let keys: std::collections::HashSet<u64> = paths.iter().map(|p| Self::path_key(p)).collect();
+        for &ei in self.visible.iter() {
+            let key = self.tile_key(ei);
+            if !keys.contains(&key) {
+                continue;
+            }
+            // (only a tile on the screen breaks apart: where it was last drawn)
+            let Some(&(y, col, _)) = self.tile_cells.get(&key) else { continue };
+            let name: SharedString = self.entries.get(ei as usize).map(|e| e.name.to_string()).unwrap_or_default().into();
+            self.dying.push(Dying { key, y, col, picture: None, name, start: now });
+            self.dissolved.insert(key, Dissolved { at: now, ei, gone: false });
+        }
+        self.slide_armed = Some(now + DISSOLVED_HIDDEN);
+        crate::motion::drive(&mut self.motion_ticker, DISSOLVE + SLIDE, cx);
+        cx.notify();
+    }
+
+    /// Stephen's patch: the entrance of a folder's rows, started at the first frame that draws rows of it (`range`, of `count`).
+    fn nav_entrance(&mut self, range: &std::ops::Range<usize>, count: usize, window: &mut Window) -> Option<crate::motion::ListEntrance> {
+        if self.nav_pending && !range.is_empty() {
+            self.nav_pending = false;
+            self.nav_in = Some(crate::motion::ListEntrance::new(range.start, range.end, count));
+        }
+        if let Some(e) = self.nav_in.as_mut() {
+            e.grow(range.start, range.end, count);
+        }
+        match self.nav_in {
+            Some(e) if e.running() => {
+                window.request_animation_frame();
+                Some(e)
+            }
+            _ => {
+                self.nav_in = None;
+                None
+            }
+        }
     }
 
     /// One tile of the grid, in any of its looks, for the visible index `vi` (`part`: the slice of its row in the grouped Grid).
@@ -3483,11 +3860,16 @@ impl FolderView {
         let selected = self.selected.contains(&ei);
         let cat = icons::category(e);
         // (hidden, a cloud file not on this PC, or cut: issue 201)
-        let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
+        let dim = e.is_hidden() || (e.is_cloud_placeholder() && cx.global::<crate::settings::Settings>().dim_cloud_files) || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
         // Settings → "Show thumbnails" off: the file type's icon instead of a preview
         let thumbs_on = cx.global::<crate::settings::Settings>().show_thumbnails;
         // the pixels the picture's box has on this screen: a picture that comes bigger is made to fit them (issue 253)
-        let box_px = (f32::from(visual_px) * window.scale_factor()).ceil() as u32;
+        // (Stephen's patch: for the plain tiles, the box at the most it can grow, one size while the window is resized: a box that
+        // changed with every width asked for every picture again, and the tiles flickered to the app's own icons)
+        let box_px = match style {
+            GridStyle::Tiles => (self.grid_thumb_px() as f32 * TILE_VISUAL * 1.5 * window.scale_factor()).ceil() as u32,
+            _ => (f32::from(visual_px) * window.scale_factor()).ceil() as u32,
+        };
         let thumb = self.parent_of(ei).map(|d| d.to_path_buf()).and_then(|d| {
             self.images.update(cx, |c, cx| {
                 if thumbs_on {
@@ -3498,10 +3880,61 @@ impl FolderView {
                 }
             })
         });
+        let dying_picture = thumb.clone();
         let is_thumb = icons::has_thumbnail(e);
-        let (visual, drawn_px): (AnyElement, Pixels) = match thumb {
-            Some(im) => (img(im).size(visual_px).object_fit(ObjectFit::Contain).when(is_thumb, |i| i.rounded(px(4.))).into_any_element(), visual_px),
-            None => (Icon::new(icons::icon_for(cat)).size(visual_px * 0.6).text_color(theme::kind_color(cat, p.dark)).into_any_element(), visual_px * 0.6),
+        // (Stephen's patch) a picture or video whose thumbnail is being made: its placeholder, with a quiet shimmer over its box; one
+        // that has just come: it fades in and settles from 92 % over its placeholder, which fades out under it (`crate::motion`)
+        let (revealed, making) = if is_thumb && thumbs_on { self.images.read(cx).last_reveal() } else { (None, false) };
+        let reveal = crate::motion::thumb_reveal(revealed);
+        if reveal.is_some() {
+            window.request_animation_frame();
+        }
+        let placeholder = |opacity: f32| Icon::new(icons::icon_for(cat)).size(visual_px * 0.6).text_color(theme::kind_color(cat, p.dark).opacity(opacity));
+        let (visual, drawn_px): (AnyElement, Pixels) = match (thumb, reveal) {
+            (Some(im), Some((o, scale, under))) => (
+                div()
+                    .relative()
+                    .size(visual_px)
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().absolute().inset_0().flex().items_center().justify_center().child(placeholder(under)))
+                    .child(img(im).size(visual_px * scale).object_fit(ObjectFit::Contain).rounded(px(4.)).opacity(o))
+                    .into_any_element(),
+                visual_px,
+            ),
+            (Some(im), None) => (img(im).size(visual_px).object_fit(ObjectFit::Contain).when(is_thumb, |i| i.rounded(px(4.))).into_any_element(), visual_px),
+            (None, _) if making && crate::motion::enabled() => {
+                let band = if p.dark { gpui_kit::hsla(0., 0., 1., 0.06) } else { gpui_kit::hsla(0., 0., 0., 0.05) };
+                let clear = band.opacity(0.);
+                let w = f32::from(visual_px);
+                (
+                    div()
+                        .relative()
+                        .size(visual_px)
+                        .rounded(px(4.))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(placeholder(1.0))
+                        .child(
+                            h_flex()
+                                .absolute()
+                                .top_0()
+                                .h_full()
+                                .w(px(w * 0.5))
+                                .child(div().h_full().w_1_2().bg(gpui_kit::linear_gradient(90., gpui_kit::linear_color_stop(clear, 0.), gpui_kit::linear_color_stop(band, 1.))))
+                                .child(div().h_full().w_1_2().bg(gpui_kit::linear_gradient(90., gpui_kit::linear_color_stop(band, 0.), gpui_kit::linear_color_stop(clear, 1.))))
+                                .with_animation(("thumb-shimmer", vi), Animation::new(crate::motion::SHIMMER).repeat(), move |el, t| el.left(px(-w * 0.5 + w * 1.5 * t))),
+                        )
+                        .into_any_element(),
+                    visual_px,
+                )
+            }
+            (None, _) => (placeholder(1.0).into_any_element(), visual_px * 0.6),
         };
         let visual = faded(visual, dim, drawn_px);
         let overlay = self.overlay_of(ei, visual_px, cx);
@@ -3665,6 +4098,19 @@ impl FolderView {
                 let sliced = part.is_some();
                 this.cell_hover(vi, *on, sliced, hover_select, cx);
             }));
+        // (Stephen's patch: a tile that is breaking apart, or broke apart, is out of sight in its place; its pieces are drawn over it)
+        let key = self.tile_key(ei);
+        if let Some(gone) = self.dissolved.get(&key).map(|d| d.gone) {
+            if gone {
+                // (an item of the same name after the deleted one left: a new one, shown)
+                self.dissolved.remove(&key);
+            } else {
+                if let Some(d) = self.dying.iter_mut().find(|d| d.key == key && d.picture.is_none()) {
+                    d.picture = dying_picture;
+                }
+                return Some(cell.opacity(0.));
+            }
+        }
         Some(cell)
     }
 
@@ -5270,6 +5716,8 @@ impl FolderView {
         let show_ext = prefs.show_extensions;
         let renamed = self.renamed.clone();
         let checkboxes = prefs.show_checkboxes;
+        // (Stephen's patch: zebra stripes, half the strength of the hover fill)
+        let stripes = prefs.row_stripes;
         let hover_select = prefs.select_on_hover;
         // folders inside an archive have no size of their own to measure
         let measurable = !self.location().path().is_some_and(crate::archive_view::is_browsable_path);
@@ -5291,6 +5739,8 @@ impl FolderView {
         let prop_ctx = self.props_row_ctx(cx);
         let mut shown: Option<(usize, usize)> = None;
         let mut out = Vec::with_capacity(range.len());
+        let n_rows = if grouped { self.rows.len() } else { self.visible.len() };
+        let entrance = self.nav_entrance(&range, n_rows, window);
         for r in range {
             let vi = if grouped {
                 match self.rows.get(r).cloned() {
@@ -5359,7 +5809,7 @@ impl FolderView {
             let is_cursor = self.cursor == Some(vi);
             let cat = icons::category(e);
             // (hidden, a cloud file not on this PC, or cut: issue 201)
-            let dim = e.is_hidden() || e.is_cloud_placeholder() || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
+            let dim = e.is_hidden() || (e.is_cloud_placeholder() && cx.global::<crate::settings::Settings>().dim_cloud_files) || (crate::cut_marks::any() && self.path_of(ei).is_some_and(|p| crate::cut_marks::is_cut(&p)));
             let name: SharedString = crate::rtl::display_text(&row_name(e, show_ext, renamed.as_ref())).into();
             let shell_icon = self
                 .parent_of(ei)
@@ -5453,23 +5903,30 @@ impl FolderView {
             // OneDrive & co. (Files' sync status): online-only = cloud, always kept here = check
             let sync_cell = col_sync.then(|| {
                 const PINNED: u32 = 0x80000;
+                // (Stephen's patch: a picture alone, no words: on this device, the green circle with its tick; online only, a blue
+                // cloud. The words are the picture's tooltip.)
+                let green: Hsla = gpui_kit::rgb(0x2EA043).into();
+                let blue: Hsla = gpui_kit::rgb(if p.dark { 0x60CDFF } else { 0x0067C0 }).into();
                 let (icon, color, label) = if e.is_cloud_placeholder() {
-                    (Some(L::Cloud), p.accent, t!("Yalnızca çevrimiçi"))
+                    (L::Cloud, blue, t!("Yalnızca çevrimiçi"))
                 } else if e.attrs & PINNED != 0 {
-                    (Some(L::CircleCheck), gpui_kit::rgb(0x2EA043).into(), t!("Her zaman bu cihazda"))
+                    (L::CircleCheck, green, t!("Her zaman bu cihazda"))
                 } else {
-                    (Some(L::CircleCheck), p.text_tertiary, t!("Bu cihazda kullanılabilir"))
+                    (L::CircleCheck, green, t!("Bu cihazda kullanılabilir"))
                 };
                 h_flex()
                     .w(px(cw[6]))
                     .flex_shrink_0()
                     .px_2()
-                    .gap_1()
                     .items_center()
                     .overflow_hidden()
-                    .text_color(p.text_secondary)
-                    .children(icon.map(|ic| Icon::new(ic).size(px(14.)).text_color(color)))
-                    .child(Self::held_text(label, cx))
+                    .child(
+                        div()
+                            .id(("sync", vi))
+                            .flex_shrink_0()
+                            .child(Icon::new(icon).size(px(14.)).text_color(color))
+                            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(w, cx)),
+                    )
             });
             let cloud_badge = if col_sync { None } else {
                 const PINNED: u32 = 0x80000;
@@ -5536,6 +5993,9 @@ impl FolderView {
                 .items_center()
                 .text_sm()
                 .relative()
+                .when(stripes && !selected && r % 2 == 1, |d| d.bg(p.hover.opacity(0.5)))
+                // (a folder just navigated to: the row drops in, `crate::motion::ListEntrance`)
+                .when_some(entrance.and_then(|e| e.row(r)), |d, (o, dy)| d.top(px(dy)).opacity(o))
                 .when(selected, |d| d.bg(p.selection).child(theme::selection_pill_joined(&p, sel_above, sel_below)))
                 .when(!selected, |d| d.hover(|s| s.bg(p.hover)))
                 // the focused one of several: an outline laid over the row, not a border of it, which moved the row's content and its
@@ -5741,8 +6201,23 @@ impl FolderView {
             self.render_column_list(list_rows_before, window, cx)
         } else if self.view_mode == ViewMode::Grid {
             let avail = self.content_width - px(12.);
-            let cols = ((avail / (self.grid_tile_w() + GRID_GAP)).floor() as usize).max(1);
+            let base = self.grid_base_tile_w() + GRID_GAP;
+            let cols = ((avail / base).floor() as usize).max(1);
             self.grid_cols = cols;
+            // (Stephen's patch: another column count, the window resized: the tiles slide to their new places, `render_grid_rows`)
+            if self.tile_cols != 0 && self.tile_cols != cols {
+                let until = Instant::now() + std::time::Duration::from_millis(150);
+                if self.slide_armed.is_none_or(|t| t < until) {
+                    self.slide_armed = Some(until);
+                }
+            }
+            self.tile_cols = cols;
+            // (the room left over in the row is shared out: every tile and its picture grow a little, until one more column fits and
+            // they are back to their own size; as Explorer does)
+            let stretch = (f32::from(avail) / cols as f32 / f32::from(base)).clamp(1.0, 1.5);
+            if (stretch - self.grid_stretch).abs() > 0.001 {
+                self.grid_stretch = stretch;
+            }
             let rows = if self.grid_grouped() { self.grid_units_now().0.len() } else { count.div_ceil(cols) };
             list_body = true;
             uniform_list("grid", rows, cx.processor(|this, range, window, cx| this.render_grid_rows(range, window, cx)))
@@ -6599,6 +7074,8 @@ fn git_style(s: rf_win::git::FileState) -> (&'static str, Hsla) {
 
 /// File name as displayed (extension hidden when the setting says so).
 fn shown_name(e: &Entry, show_ext: bool) -> String {
+    // (Stephen's patch: a shortcut's extension stays hidden even with extensions shown, as Explorer does: `.lnk`, `.url`...)
+    let show_ext = show_ext && !crate::shell::desktop::names::extension_never_shown(&e.name);
     if show_ext || e.is_dir() || e.ext.is_empty() {
         e.shown().to_string()
     } else {
@@ -7327,6 +7804,136 @@ const SHARED_LAYOUT: &str = "<all folders>";
 /// The layouts' key of the one layout all searches share.
 const SEARCH_LAYOUT: &str = "<search results>";
 /// The layouts' key of a tag's layout.
+/// Stephen's patch: how long a deleted tile takes to break apart, how long the others take to slide into the room, and how long a
+/// tile that broke apart stays out of sight waiting for the listing to drop it (a delete that failed shows it again after that).
+const DISSOLVE: std::time::Duration = std::time::Duration::from_millis(700);
+const SLIDE: std::time::Duration = std::time::Duration::from_millis(260);
+const DISSOLVED_HIDDEN: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// How long a new item takes to grow in from its middle.
+const GROW: std::time::Duration = std::time::Duration::from_millis(220);
+
+/// A deleted tile out of sight: since when, which entry it was, and whether the listing has dropped it.
+struct Dissolved {
+    at: Instant,
+    ei: u32,
+    gone: bool,
+}
+
+/// A tile sliding from where it stood: its offset at `start` (logical px), and how long it waits before it moves.
+#[derive(Clone, Copy)]
+struct TileSlide {
+    from: (f32, f32),
+    start: Instant,
+    wait: std::time::Duration,
+}
+
+impl TileSlide {
+    fn progress(&self, now: Instant) -> f32 {
+        let t = now.saturating_duration_since(self.start + self.wait).as_secs_f32() / SLIDE.as_secs_f32();
+        crate::motion::ease_point(t.clamp(0., 1.))
+    }
+
+    fn offset(&self, now: Instant) -> (f32, f32) {
+        let k = 1. - self.progress(now);
+        (self.from.0 * k, self.from.1 * k)
+    }
+
+    fn done(&self, now: Instant) -> bool {
+        now >= self.start + self.wait + SLIDE
+    }
+}
+
+/// A deleted tile breaking apart where it stood.
+struct Dying {
+    key: u64,
+    /// The top of its row in the list (logical px) and its column.
+    y: f32,
+    col: usize,
+    picture: Option<Arc<RenderImage>>,
+    name: SharedString,
+    start: Instant,
+}
+
+/// The pieces of a deleted tile: its picture cut into a grid, each piece drifting up and to the right and fading, from the left side
+/// of the picture to the right (a sweep that turns it to dust); its name fades first.
+/// A row of tiles as the list draws it: a slice of the grouped grid shows its part of the row.
+fn finish_grid_row(r: Div, part: Option<usize>, slice_h: Pixels) -> AnyElement {
+    match part {
+        None => r.into_any_element(),
+        Some(part) => div().w_full().h(slice_h).child(div().relative().top(-(slice_h * part as f32)).w_full().child(r)).into_any_element(),
+    }
+}
+
+fn dissolve_ghost(d: &Dying, now: Instant, slot_x: f32, top: f32, tile_w: Pixels, row_h: Pixels, visual_px: Pixels, style: GridStyle) -> AnyElement {
+    const N: usize = 7;
+    let t = (now.duration_since(d.start).as_secs_f32() / DISSOLVE.as_secs_f32()).clamp(0., 1.);
+    let left = d.col as f32 * slot_x;
+    let (tw, vp) = (f32::from(tile_w), f32::from(visual_px));
+    // where the picture is in the tile (the plain tiles: centred under 4 + 2 px; the other looks: their left edge)
+    let (px0, py0, side) = if style == GridStyle::Tiles { ((tw - vp) / 2., 6., vp) } else { (8., (f32::from(row_h) - vp) / 2., vp) };
+    let piece = side / N as f32;
+    let mut ghost = div().absolute().left(px(left)).top(px(top)).w(tile_w).h(row_h - px(4.));
+    // a little noise of its own for each piece, the same at every frame
+    let noise = |i: usize, salt: u64| {
+        let mut x = d.key ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        (x % 1000) as f32 / 1000.
+    };
+    for gy in 0..N {
+        for gx in 0..N {
+            let i = gy * N + gx;
+            // (each piece starts a little after the one on its left, with some scatter)
+            let delay = (gx as f32 / N as f32) * 0.45 + noise(i, 1) * 0.15;
+            let lt = ((t - delay) / 0.4).clamp(0., 1.);
+            if lt >= 1. {
+                continue;
+            }
+            let e = lt * lt;
+            let (dx, dy) = ((14. + 26. * noise(i, 2)) * e, (-10. - 24. * noise(i, 3)) * e);
+            let size = piece * (1. - 0.6 * e);
+            let (x, y) = (px0 + gx as f32 * piece + dx, py0 + gy as f32 * piece + dy);
+            let cut = div().absolute().left(px(x)).top(px(y)).size(px(size + 0.5)).overflow_hidden().opacity(1. - e);
+            let cut = match &d.picture {
+                Some(im) => cut.child(
+                    img(im.clone())
+                        .absolute()
+                        .left(px(-(gx as f32) * piece))
+                        .top(px(-(gy as f32) * piece))
+                        .size(px(side))
+                        .object_fit(ObjectFit::Contain),
+                ),
+                None => cut.bg(gpui_kit::hsla(0., 0., 0.6, 0.6)),
+            };
+            ghost = ghost.child(cut);
+        }
+    }
+    // its name, under the picture, fades in the first third
+    if style == GridStyle::Tiles {
+        let o = (1. - t * 3.).clamp(0., 1.);
+        if o > 0. {
+            ghost = ghost.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(py0 + side + 6.))
+                    .text_xs()
+                    .text_center()
+                    .opacity(o)
+                    .truncate()
+                    .child(d.name.clone()),
+            );
+        }
+    }
+    ghost.into_any_element()
+}
+
+/// The key the Gallery's layout is kept under.
+const GALLERY_LAYOUT: &str = "<gallery>";
+
 fn tag_layout_key(id: u32) -> PathBuf {
     PathBuf::from(format!("<tag {id}>"))
 }

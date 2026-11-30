@@ -178,7 +178,9 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         Kind::Thumbnail => unsafe {
             factory
                 .GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))
-                .or_else(|_| factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK))?
+                // (Stephen's patch: no preview, so the icon, asked at a size icons come in: asked at another one, the shell put a
+                // smaller icon in the middle of a picture of that size, and a folder's tile showed a little folder)
+                .or_else(|_| factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK))?
         },
         Kind::ThumbnailOnly => unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))? },
     };
@@ -196,12 +198,12 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         && r.as_ref().is_ok_and(|b| b.data.chunks_exact(4).all(|p| p[3] == 255))
         && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
     {
-        let hbmp = unsafe { factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? };
+        let hbmp = unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? };
         let r = hbitmap_to_bgra(hbmp);
         unsafe {
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
         }
-        return r;
+        return r.map(|b| fit_to(b, size));
     }
     r
 }

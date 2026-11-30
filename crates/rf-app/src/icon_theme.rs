@@ -399,7 +399,7 @@ fn read_asset(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
-fn raster_svg_bytes(svg: &[u8], px: u32) -> Option<Arc<RenderImage>> {
+pub(crate) fn raster_svg_bytes(svg: &[u8], px: u32) -> Option<Arc<RenderImage>> {
     use resvg::{tiny_skia, usvg};
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     let mut opt = usvg::Options::default();
@@ -676,7 +676,7 @@ fn known_folder_names(kind: rf_win::known::KnownFolder) -> &'static [&'static st
 #[cfg(test)]
 pub fn image(theme: IconThemePref, pack: &str, cat: Category, ext: &str, px: u32) -> Option<Arc<RenderImage>> {
     match theme {
-        IconThemePref::Windows | IconThemePref::Legacy => None,
+        IconThemePref::Windows | IconThemePref::Legacy | IconThemePref::Rustyfiles => None,
         IconThemePref::Freedesktop => {
             let names = image_names(cat, ext);
             image_for_names(pack, &names, px)

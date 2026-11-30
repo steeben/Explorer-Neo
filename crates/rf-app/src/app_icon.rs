@@ -34,6 +34,25 @@ pub fn reapply(icon: Option<String>) {
     }
 }
 
+/// File Explorer's own program, whose icon the Windows look gives rustyfiles (Stephen's patch).
+pub fn explorer_exe() -> Option<String> {
+    let w = std::env::var_os("WINDIR")?;
+    let p = std::path::Path::new(&w).join("explorer.exe");
+    p.exists().then(|| p.to_string_lossy().into_owned())
+}
+
+/// The icon rustyfiles shows (its windows and its shortcuts): the one chosen in Settings, else File Explorer's in the Windows look,
+/// else the program's own (`None`).
+pub fn effective(chosen: Option<&str>) -> Option<String> {
+    // (the Windows look no longer changes it: File Explorer's icon is a choice of its own in Settings > Appearance > App icon)
+    chosen.map(str::trim).filter(|c| !c.is_empty()).map(str::to_string)
+}
+
+/// The shortcuts get `icon` (`None`: the program's own).
+pub fn write_now(icon: Option<String>) {
+    write(icon);
+}
+
 fn write(icon: Option<String>) {
     std::thread::spawn(move || {
         rf_win::shell::ensure_com();

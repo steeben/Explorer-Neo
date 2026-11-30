@@ -5,10 +5,14 @@
 //! although rustyfiles is the default file manager). Such a program starts `explorer.exe /select,"<file>"` by name, so nothing
 //! that decides the default is asked; the only thing rustyfiles can do is notice the window that appears.
 //!
-//! HOW. A WinEvent hook (out of context, no code in Explorer) reports every window shown; a top-level `CabinetWClass` window not
-//! seen before is looked at a moment later (its view has to be there), through the shell's list of its windows. A window whose
-//! folder is no file-system folder (This PC, Control Panel) is left alone, and so is every window shown while rustyfiles itself
-//! is opening Explorer ([`quiet_for`]).
+//! HOW. A WinEvent hook (out of context, no code in Explorer) reports every window made and shown; a top-level `CabinetWClass`
+//! window not seen before is looked at as soon as its view is there (every 30 ms), through the shell's list of its windows. A
+//! window whose folder is no file-system folder (This PC, Control Panel) is left alone, and so is every window shown while
+//! rustyfiles itself is opening Explorer ([`quiet_for`]).
+//!
+//! Stephen's patch: the window is made see-through the moment it is made (a layered window at alpha 0), so that File Explorer is
+//! never seen before rustyfiles opens the place (it showed for most of a second, then closed); a window that is left alone is
+//! made visible again at once, or after [`GIVE_UP`] at the latest.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -19,9 +23,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::Foundation::COLORREF;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_SHOW, GA_ROOT, GetAncestor, GetMessageW, KillTimer, MSG, OBJID_WINDOW, PostMessageW, SetTimer,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_TIMER,
+    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetMessageW, GetWindowLongPtrW, KillTimer,
+    LWA_ALPHA, MSG, OBJID_WINDOW, PostMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_TIMER, WS_EX_LAYERED,
 };
 
 /// Where an Explorer window was: its folder, and the item selected in it.
@@ -37,8 +43,10 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
 static HANDLER: Mutex<Option<Box<dyn Fn(Caught) + Send>>> = Mutex::new(None);
 
-/// How long after it appears a window is read (Explorer fills its view after showing the frame).
-const SETTLE: Duration = Duration::from_millis(600);
+/// How long after it appears a window is read (Explorer fills its view after showing the frame): at once, and every
+/// [`LOOK_EVERY`] until its view is there (Stephen's patch; it was read once 600 ms after it showed).
+const SETTLE: Duration = Duration::from_millis(0);
+const LOOK_EVERY: u32 = 30;
 /// How long a window that is not ready yet is tried again.
 const GIVE_UP: Duration = Duration::from_secs(4);
 
@@ -72,24 +80,84 @@ thread_local! {
     /// Windows seen (shown at least once), and those waiting to be read: (window, first seen).
     static SEEN: std::cell::RefCell<HashSet<isize>> = std::cell::RefCell::new(HashSet::new());
     static WAITING: std::cell::RefCell<Vec<(isize, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Windows made see-through, with their own extended style (given back when they are left alone).
+    static VEILED: std::cell::RefCell<std::collections::HashMap<isize, isize>> = std::cell::RefCell::new(Default::default());
+    /// The timer that looks at the waiting windows, while there are any.
+    static TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes an Explorer window see-through, not yet drawn on the screen (it stays where it is, with its taskbar button).
+fn veil(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    if VEILED.with(|v| v.borrow().contains_key(&key)) {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        if SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).is_ok() {
+            VEILED.with(|v| v.borrow_mut().insert(key, ex));
+        } else {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        }
+    }
+}
+
+/// Gives a window that is left alone its look back.
+fn unveil(hwnd: HWND) {
+    let Some(ex) = VEILED.with(|v| v.borrow_mut().remove(&(hwnd.0 as isize))) else { return };
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+    }
+}
+
+fn start_looking() {
+    if TIMER.with(|t| t.get()) == 0 {
+        let id = unsafe { SetTimer(None, 0, LOOK_EVERY, None) };
+        TIMER.with(|t| t.set(id));
+    }
+}
+
+fn stop_looking() {
+    let id = TIMER.with(|t| t.replace(0));
+    if id != 0 {
+        let _ = unsafe { KillTimer(None, id) };
+    }
+}
+
+/// Is this a top-level Explorer frame that rustyfiles may take over now?
+fn wanted(hwnd: HWND, id_object: i32, id_child: i32) -> bool {
+    id_object == OBJID_WINDOW.0
+        && id_child == 0
+        && !hwnd.is_invalid()
+        && ON.load(Ordering::Relaxed)
+        && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
+        && crate::look::target::class_of(hwnd) == "CabinetWClass"
+        && now_ms() >= QUIET_UNTIL.load(Ordering::Relaxed)
+}
+
+unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+    // (made: see-through before its first frame; looked at when it is shown)
+    if wanted(hwnd, id_object, id_child) && !SEEN.with(|s| s.borrow().contains(&(hwnd.0 as isize))) {
+        veil(hwnd);
+    }
 }
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
-    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() || !ON.load(Ordering::Relaxed) {
-        return;
-    }
     // top-level Explorer frames only
-    if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd || crate::look::target::class_of(hwnd) != "CabinetWClass" {
+    if !wanted(hwnd, id_object, id_child) {
+        unveil(hwnd);
         return;
     }
     let key = hwnd.0 as isize;
     if !SEEN.with(|s| s.borrow_mut().insert(key)) {
         return;
     }
-    if now_ms() < QUIET_UNTIL.load(Ordering::Relaxed) {
-        return;
-    }
+    veil(hwnd);
     WAITING.with(|w| w.borrow_mut().push((key, Instant::now())));
+    start_looking();
+    look_at_waiting();
 }
 
 fn run() {
@@ -101,8 +169,11 @@ fn run() {
         log::warn!("explorer catch: the window hook could not be set");
         return;
     }
-    // a look at the waiting windows five times a second
-    let timer = unsafe { SetTimer(None, 0, 200, None) };
+    // (Stephen's patch: windows made, to make them see-through before they are first drawn)
+    let _create = unsafe {
+        SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, None, Some(on_create), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+    };
+    // the waiting windows are looked at while there are any (`start_looking`)
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         if msg.message == WM_TIMER {
@@ -114,20 +185,23 @@ fn run() {
             DispatchMessageW(&msg);
         }
     }
-    let _ = unsafe { KillTimer(None, timer) };
+    stop_looking();
 }
 
 fn look_at_waiting() {
     let due: Vec<(isize, Instant)> = WAITING.with(|w| w.borrow().iter().copied().filter(|(_, t)| t.elapsed() >= SETTLE).collect());
     for (key, first) in due {
         if !ON.load(Ordering::Relaxed) {
-            WAITING.with(|w| w.borrow_mut().clear());
+            for (k, _) in WAITING.with(|w| std::mem::take(&mut *w.borrow_mut())) {
+                unveil(HWND(k as *mut _));
+            }
+            stop_looking();
             return;
         }
         let hwnd = HWND(key as *mut _);
-        let place = crate::look::target::explorer_place(key);
+        let place = crate::look::target::explorer_place_state(key);
         let done = match place {
-            Some(c) => {
+            crate::look::target::PlaceState::Ready(c) => {
                 let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                 log::info!("explorer catch: took over {:?}", c.folder);
                 if let Ok(h) = HANDLER.lock()
@@ -137,12 +211,26 @@ fn look_at_waiting() {
                 }
                 true
             }
-            // not ready yet, or no file-system folder: tried again for a while, then left alone
-            None => first.elapsed() >= GIVE_UP,
+            // no file-system folder (This PC, Home): left alone, and seen at once
+            crate::look::target::PlaceState::NotAFolder => {
+                unveil(hwnd);
+                true
+            }
+            // not ready yet: tried again for a while, then left alone
+            crate::look::target::PlaceState::NotYet => {
+                let over = first.elapsed() >= GIVE_UP;
+                if over {
+                    unveil(hwnd);
+                }
+                over
+            }
         };
         if done {
             WAITING.with(|w| w.borrow_mut().retain(|(k, _)| *k != key));
         }
+    }
+    if WAITING.with(|w| w.borrow().is_empty()) {
+        stop_looking();
     }
 }
 

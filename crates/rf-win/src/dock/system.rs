@@ -67,6 +67,12 @@ fn rect_of(r: windows::Win32::Foundation::RECT) -> Rect {
 
 /// The primary monitor now. `None` only when Windows has no monitor to give (a session without a display).
 pub fn primary_monitor() -> Option<MonitorInfo> {
+    // (Stephen's patch: the main dock's display when one is chosen and connected, see `home`)
+    if super::home::chosen().is_some()
+        && let Some(d) = super::monitors::displays().into_iter().find(|d| d.primary)
+    {
+        return Some(d.info);
+    }
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -180,7 +186,7 @@ fn edge_band() -> Option<Rect> {
     *EDGE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn wake_system() {
+pub fn wake_system() {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
     let h = SYSTEM_WINDOW.load(Ordering::SeqCst);

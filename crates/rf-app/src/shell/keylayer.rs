@@ -251,7 +251,10 @@ impl Actions for GpuiActions<'_> {
         // goes to Explorer)
         if ROLE.get() == Some(&Role::Main) {
             // (in front: this program is not the one in front when the key comes, issue 367)
-            if let Some(rf_win::switcher::activate::Outcome::Flashed) = crate::open_main_window_in_front(None, self.cx) {
+            // (Stephen's patch: a new window at Home, as Explorer's Win+E; with no place it was a copy of the last window; its address bar
+            // ready to type)
+            crate::workspace::EDIT_ADDRESS_ON_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(rf_win::switcher::activate::Outcome::Flashed) = crate::open_main_window_in_front(Some(rf_core::Location::Home), self.cx) {
                 log::info!("win+e: Windows would not let the new window come to the front; its taskbar button flashes");
             }
             return;
@@ -353,7 +356,7 @@ pub fn watch(cx: &mut App, role: Role) {
         let mut last = None;
         loop {
             cx.background_executor().timer(Duration::from_secs(4)).await;
-            let now = cx.update(|cx| (rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled)));
+            let now = cx.update(|cx| (rf_win::default_fm::win_e_enabled(rf_win::default_fm::CLASSES), cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled)));
             if last.is_some_and(|l| l != now) {
                 cx.update(|cx| apply(cx, role));
             }
@@ -370,7 +373,8 @@ fn apply(cx: &mut App, role: Role) {
         Role::Main => (false, false),
     };
     let dock_enabled = cx.try_global::<Settings>().is_some_and(|s| s.dock_enabled);
-    let win_e = win_e_wanted(role, rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES), dock_enabled);
+    // (Stephen's patch: Win+E is a switch of its own, not part of the default file manager)
+    let win_e = win_e_wanted(role, rf_win::default_fm::win_e_enabled(rf_win::default_fm::CLASSES), dock_enabled);
     if !win && !alt && !win_e {
         stop_because(cx, "both settings are off");
         if role == Role::Dock {

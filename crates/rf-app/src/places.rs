@@ -258,6 +258,99 @@ fn same_recent(a: &[Recent], b: &[Recent]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.target == y.target && x.used_ms == y.used_ms && x.is_dir == y.is_dir)
 }
 
+/// A Phone Link device's folder (`%USERPROFILE%\CrossDevice\<device>`): a device, not a cloud (Stephen's patch).
+pub fn is_cross_device(path: &std::path::Path) -> bool {
+    path.to_string_lossy().to_lowercase().contains(r"\crossdevice\")
+}
+
+/// A WSL distribution's folder (`\\wsl.localhost\<name>`, `\\wsl$\<name>`): a device in the sidebar (Stephen's patch).
+pub fn is_wsl(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy().to_lowercase();
+    s.starts_with(r"\\wsl.localhost\") || s.starts_with(r"\\wsl$\")
+}
+
+/// Stephen's patch: what the last load found, for Settings > Sidebar (which has no window's places to read): the cloud drives under
+/// Home and the Windows libraries.
+static KNOWN_CLOUDS: std::sync::Mutex<Vec<Pinned>> = std::sync::Mutex::new(Vec::new());
+static KNOWN_LIBRARIES: std::sync::Mutex<Vec<rf_win::libraries::Library>> = std::sync::Mutex::new(Vec::new());
+
+/// The cloud drives Home can show (whether hidden or not), as the last load found them.
+pub fn known_clouds() -> Vec<Pinned> {
+    KNOWN_CLOUDS.lock().map(|v| v.clone()).unwrap_or_default()
+}
+
+/// The Windows libraries, as the last load found them.
+pub fn known_libraries() -> Vec<rf_win::libraries::Library> {
+    KNOWN_LIBRARIES.lock().map(|v| v.clone()).unwrap_or_default()
+}
+
+/// The name of the Gallery's location: the Pictures library under this name is the Gallery (Stephen's patch), its pictures and videos
+/// from every folder of the library and the folders in them, as Explorer's Gallery has them.
+pub const GALLERY: &str = "Gallery";
+
+/// The Gallery, where Windows has a Pictures library.
+pub fn gallery_location() -> Option<rf_core::Location> {
+    rf_win::libraries::pictures_file().map(|file| rf_core::Location::Library { file, name: GALLERY.to_string() })
+}
+
+pub fn is_gallery(loc: &rf_core::Location) -> bool {
+    matches!(loc, rf_core::Location::Library { name, .. } if name == GALLERY)
+}
+
+/// A picture or a video, by its extension (lower case, no dot): what the Gallery shows.
+pub fn is_gallery_media(ext: &str) -> bool {
+    matches!(
+        ext,
+        "jpg" | "jpeg" | "jpe" | "png" | "gif" | "bmp" | "webp" | "heic" | "heif" | "avif" | "jxl" | "tif" | "tiff" | "dng" | "cr2" | "cr3" | "nef" | "arw" | "raf" | "orf" | "rw2"
+            | "mp4" | "mov" | "m4v" | "mkv" | "avi" | "wmv" | "webm" | "3gp" | "mts" | "m2ts"
+    )
+}
+
+/// The six folders the sidebar's Libraries always has (Stephen's patch): Desktop, Downloads, Documents, Pictures, Music, Videos.
+pub fn default_library_folders() -> Vec<PathBuf> {
+    [dirs::desktop_dir(), dirs::download_dir(), dirs::document_dir(), dirs::picture_dir(), dirs::audio_dir(), dirs::video_dir()]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The cloud folders for the top of the sidebar (see `Places::top_cloud`): the sync roots Windows has for this account (not a phone's
+/// Cross Device folder, not OneDrive's temporary one), named as Explorer names them, then Google Drive, Dropbox, iCloud and every
+/// other cloud folder from `cloud` (Stephen's patch: all of them are under Home now; WSL is under Devices).
+fn top_clouds(cloud: &[Pinned]) -> Vec<Pinned> {
+    let mut out: Vec<Pinned> = Vec::new();
+    let same = |a: &std::path::Path, b: &std::path::Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    for r in rf_win::syncroots::list() {
+        let p = r.path.to_string_lossy().to_lowercase();
+        if r.provider.eq_ignore_ascii_case("CrossDevice") || p.contains("cloudtemp") || out.iter().any(|o| same(&o.path, &r.path)) {
+            continue;
+        }
+        out.push(Pinned { title: r.name, path: r.path, icon: L::Cloud });
+    }
+    for c in cloud {
+        let known = ["Google Drive", "Dropbox", "iCloud Drive"].iter().any(|k| c.title.starts_with(k));
+        // (Google Drive is its drive, "G:\", as Explorer shows it: with Google Drive's own picture, and "My Drive" inside)
+        let mut c = c.clone();
+        if c.title.starts_with("Google Drive")
+            && let Some(root) = c.path.ancestors().last().map(std::path::Path::to_path_buf).filter(|r| r.as_os_str().len() <= 3)
+        {
+            c.path = root;
+        }
+        if known && !out.iter().any(|o| same(&o.path, &c.path)) {
+            out.push(c);
+        }
+    }
+    for c in cloud {
+        // (not OneDrive's temporary folder, OneDriveCloudTemp, which Windows lists as a sync root of the account too)
+        let temp = c.path.to_string_lossy().to_lowercase().contains("cloudtemp");
+        if temp || is_cross_device(&c.path) || is_wsl(&c.path) || c.title.starts_with("Google Drive") || out.iter().any(|o| same(&o.path, &c.path)) {
+            continue;
+        }
+        out.push(c.clone());
+    }
+    out
+}
+
 /// Cloud folders (OneDrive, Dropbox, iCloud, Google Drive) and WSL distributions.
 fn load_cloud_and_wsl() -> Vec<Pinned> {
     let mut out = Vec::new();
@@ -318,6 +411,9 @@ fn load_cloud_and_wsl() -> Vec<Pinned> {
 pub struct Places {
     pub drives: Vec<Drive>,
     pub cloud: Vec<Pinned>,
+    /// The cloud folders Explorer's navigation pane has at its top: the OneDrive accounts Windows syncs, Google Drive, Dropbox and
+    /// iCloud (Stephen's patch; the rest of `cloud` stays in its own section).
+    pub top_cloud: Vec<Pinned>,
     pub pinned: Vec<Pinned>,
     pub recent: Vec<Recent>,
     /// Windows writes no recent items (switched off in its settings or by a policy): Home says so instead of an empty list.
@@ -349,6 +445,7 @@ impl Places {
             Self {
                 drives: Vec::new(),
                 cloud: Vec::new(),
+                top_cloud: Vec::new(),
                 pinned: Vec::new(),
                 recent: Vec::new(),
                 recent_off: false,
@@ -537,17 +634,26 @@ impl Places {
                     .into_iter()
                     .map(|path| match known.iter().find(|(_, p)| *p == path) {
                         Some((k, _)) => Pinned { title: k.title().to_string(), path, icon: known_icon(*k) },
-                        None => Pinned {
-                            title: rf_core::history::display_name(&path),
-                            path,
-                            icon: L::Folder,
-                        },
+                        None => {
+                            // (Stephen's patch: a pinned drive is called as Explorer calls it, "Media Storage (\SERVER) (A:)", not "A:")
+                            let s = path.to_string_lossy();
+                            let b = s.as_bytes();
+                            let drive_root = (b.len() == 2 || b.len() == 3) && b[1] == b':' && b[0].is_ascii_alphabetic();
+                            if drive_root {
+                                let title = rf_win::shellfolder::display_name(&s).unwrap_or_else(|| rf_core::history::display_name(&path));
+                                Pinned { title, path, icon: L::HardDrive }
+                            } else {
+                                Pinned { title: rf_core::history::display_name(&path), path, icon: L::Folder }
+                            }
+                        }
                     })
                     .collect(),
             };
             // (less the drives the user hides and the ones Explorer hides)
             let drives = rf_win::drives::visible_drives();
             let libraries = rf_win::libraries::list();
+            // (the localized names of the Libraries section's six folders, read here: the drawing only looks in the cache)
+            rf_win::localized::warm(default_library_folders());
             let network = rf_win::network::network_shortcuts();
             (pinned, drives, libraries, network)
         });
@@ -568,6 +674,9 @@ impl Places {
             let _ = this.update(cx, |p, cx| {
                 p.pinned = pinned;
                 p.drives = drives;
+                if let Ok(mut k) = KNOWN_LIBRARIES.lock() {
+                    *k = libraries.clone();
+                }
                 p.libraries = libraries;
                 p.network = network;
                 p.loaded = true;
@@ -580,6 +689,10 @@ impl Places {
                     p.recent = recent;
                     p.recent_off = !tracking;
                     p.recent_read = Some(began);
+                }
+                p.top_cloud = top_clouds(&cloud);
+                if let Ok(mut k) = KNOWN_CLOUDS.lock() {
+                    *k = p.top_cloud.clone();
                 }
                 p.cloud = cloud;
                 p.extras_loaded = true;

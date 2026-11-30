@@ -8,6 +8,22 @@ use gpui_kit::component::Icon;
 use gpui_kit::{AnyElement, IntoElement, ParentElement, Pixels, Styled, div};
 use rf_core::Entry;
 
+/// File Explorer's Home, as the shell names it: its picture is Windows' own Home icon (Stephen's patch).
+/// Stephen's patch: an empty folder of the app's own (in its settings folder), whose shell picture is Windows' plain folder: an
+/// ordinary folder's own picture shows a preview of what is in it. Made at the first call.
+pub fn plain_folder() -> Option<String> {
+    static PLAIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PLAIN
+        .get_or_init(|| {
+            let d = crate::settings::app_dir()?.join("plain-folder");
+            std::fs::create_dir_all(&d).ok()?;
+            Some(d.to_string_lossy().into_owned())
+        })
+        .clone()
+}
+
+pub const WINDOWS_HOME_PARSING: &str = "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}";
+
 pub fn windows_home_icon(size: Pixels) -> AnyElement {
     #[cfg(target_os = "windows")]
     {
@@ -51,6 +67,8 @@ pub fn windows_theme_icon_glyph(icon: L) -> Option<char> {
     let glyph = match name {
         "arrow-left" => 0xE72B,
         "arrow-right" => 0xE72A,
+        // (Stephen's patch: Windows' own Up, its tail as long as Back's and Forward's)
+        "arrow-up" => 0xE74A,
         "arrow-down-up" | "arrow-up-down" => 0xE8CB,
         "chevron-down" => 0xE70D,
         "circle-plus" | "plus" => 0xE710,

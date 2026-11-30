@@ -33,6 +33,18 @@ pub struct ConflictView {
     /// Taken by the first answer (the copy thread waits for exactly one).
     reply: Rc<RefCell<Option<Reply>>>,
     focus: FocusHandle,
+    /// Stephen's patch: closed at this moment and fading out (`crate::motion::EXIT`): a picture that answers nothing more.
+    leaving: Option<std::time::Instant>,
+}
+
+/// The dialog that was closed last, while it fades out.
+struct Leaving(Option<(AnyWindowHandle, Entity<ConflictView>, std::time::Instant)>);
+impl Global for Leaving {}
+
+/// The dialog of this window that is fading out, if one is.
+pub fn leaving(window: &Window, cx: &App) -> Option<Entity<ConflictView>> {
+    let (handle, view, since) = cx.try_global::<Leaving>()?.0.as_ref()?;
+    (*handle == window.window_handle() && since.elapsed() < crate::motion::EXIT).then(|| view.clone())
 }
 
 struct Host(Option<(AnyWindowHandle, Entity<ConflictView>, Option<FocusHandle>)>);
@@ -57,7 +69,7 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
         }
         let restore = window.focused(cx);
         let n = list.len();
-        let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl: 0, reply: r2, focus: cx.focus_handle() });
+        let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl: 0, reply: r2, focus: cx.focus_handle(), leaving: None });
         window.focus(&view.read(cx).focus.clone(), cx);
         window.activate_window();
         cx.set_global(Host(Some((window.window_handle(), view, restore))));
@@ -88,8 +100,26 @@ pub fn current(window: &Window, cx: &App) -> Option<Entity<ConflictView>> {
 }
 
 fn close(window: &mut Window, cx: &mut App) {
-    let Some(Some((_, _, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    let Some(Some((handle, view, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
     cx.set_global(Host(None));
+    // (a quick fade out, as a picture; let go once it has faded)
+    if crate::motion::enabled() {
+        let now = std::time::Instant::now();
+        // (closed from inside its own answer the view is being updated: the mark is set a moment later, before the next frame)
+        let marked = view.clone();
+        cx.defer(move |cx| marked.update(cx, |d, _| d.leaving = Some(now)));
+        cx.set_global(Leaving(Some((handle, view, now))));
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(crate::motion::EXIT + std::time::Duration::from_millis(30)).await;
+            cx.update(|cx| {
+                if cx.try_global::<Leaving>().is_some_and(|l| l.0.as_ref().is_some_and(|(_, _, at)| *at == now)) {
+                    cx.set_global(Leaving(None));
+                    cx.refresh_windows();
+                }
+            });
+        })
+        .detach();
+    }
     if let Some(f) = restore {
         window.focus(&f, cx);
     }
@@ -116,6 +146,9 @@ impl ConflictView {
     }
 
     fn answer(&mut self, answer: Option<Vec<Resolve>>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving.is_some() {
+            return;
+        }
         self.send(answer);
         close(window, cx);
     }
@@ -347,6 +380,11 @@ fn button(p: &Palette, id: &'static str, text: &'static str, primary: bool) -> S
 impl Render for ConflictView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        // (fading out: opacity alone, linear, over `motion::EXIT`)
+        let gone = self.leaving.map(|since| (since.elapsed().as_secs_f32() / crate::motion::EXIT.as_secs_f32()).min(1.0));
+        if gone.is_some_and(|g| g < 1.0) {
+            window.request_animation_frame();
+        }
         let n = self.list.len();
         let place = |c: Option<&Conflict>, dst: bool| {
             c.and_then(|c| if dst { c.dst.parent() } else { c.src.parent() }).map(rf_core::history::display_name).unwrap_or_default()
@@ -423,8 +461,9 @@ impl Render for ConflictView {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.35))
+            .when_some(gone, |d, g| d.opacity(1.0 - g))
             .track_focus(&self.focus)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(gone.is_none(), |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.on_key(ev, window, cx)))
             .child(
                 v_flex()
@@ -449,7 +488,7 @@ impl Render for ConflictView {
                     .children(single)
                     .child(v_flex().min_h_0().flex_1().child(body))
                     .child(div().px_6().py_4().mt_3().bg(p.hover).border_t_1().border_color(p.divider).child(footer))
-                    .with_animation("conflict-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| {
+                    .with_animation("conflict-in", crate::motion::enter(crate::motion::LARGE), |el, t| {
                         el.opacity(t).mt(px(10. * (1. - t)))
                     }),
             )

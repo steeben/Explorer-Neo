@@ -85,6 +85,8 @@ pub(crate) enum Control {
     /// The left island's search (a dropdown).
     Search(fn(&Settings) -> crate::settings::DockSearch, fn(&mut Settings, crate::settings::DockSearch)),
     City(fn(&Settings) -> &str, fn(&mut Settings, String)),
+    /// The display of the main dock (a dropdown of the connected displays by number, 0: Windows' primary one). Stephen's patch.
+    MainDisplay(fn(&Settings) -> u8, fn(&mut Settings, u8)),
 }
 
 /// How an entry is drawn with the current settings.
@@ -298,6 +300,16 @@ pub(crate) fn entries() -> Vec<Entry> {
             t!("Dock'u her ekranda göster"),
             Some(t!("Birden çok ekranınız varsa her ekranın altında bir dock bulunur: Başlat logosu ve arama, uygulamalar, saat ve zil. Hava durumu, tepsi simgeleri, ağ ve ses düğmeleri yalnızca ana ekrandaki dock'ta kalır. Ekran dar kalırsa önce arama alanı düğmeye dönüşür, sonra zil gider. Kapalıyken ya da tek ekranda dock yalnızca ana ekrandadır.")),
             Control::Switch(|s| s.dock_all_monitors, |s, v| s.dock_all_monitors = v),
+        ),
+        e(
+            "dock-main-display",
+            "dock_main_display",
+            General,
+            dock,
+            L::Monitor,
+            crate::i18n::t("Main dock display"),
+            Some(crate::i18n::t("The display whose dock holds the tray icons, the network and volume buttons, the notifications and the weather. The other displays get the smaller dock (with \"Show the dock on every display\" on). Windows' own main display does not change.")),
+            Control::MainDisplay(|s| main_display_number(&s.dock_main_display), |s, n| s.dock_main_display = main_display_name(n)),
         ),
         e(
             "dock-magnify",
@@ -607,6 +619,31 @@ fn note_line(p: &Palette, text: impl Into<SharedString>, warning: bool) -> Div {
     div().pl(px(50.)).pr_4().pb_3().text_xs().text_color(if warning { p.danger } else { p.text_secondary }).child(text.into())
 }
 
+/// The setting's text ("", "left", "right") as the dropdown's value.
+fn main_display_number(choice: &str) -> u8 {
+    match choice {
+        "left" => 1,
+        "right" => 2,
+        _ => 0,
+    }
+}
+
+fn main_display_name(n: u8) -> String {
+    match n {
+        1 => "left".into(),
+        2 => "right".into(),
+        _ => String::new(),
+    }
+}
+
+fn main_display_choices() -> Vec<(u8, String)> {
+    vec![
+        (0, crate::i18n::t("Windows' main display").to_string()),
+        (1, crate::i18n::t("The leftmost display").to_string()),
+        (2, crate::i18n::t("The rightmost display").to_string()),
+    ]
+}
+
 fn apps_where_choices() -> Vec<(DockAppsWhere, String)> {
     vec![(DockAppsWhere::All, t!("Her ekranda hepsi").into()), (DockAppsWhere::Window, t!("Pencerenin olduğu ekranda").into())]
 }
@@ -629,6 +666,7 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         Control::Magnify(get, set) => dropdown(e.id, p, get(s), magnify_choices(), set),
         Control::AppsWhere(get, set) => dropdown(e.id, p, get(s), apps_where_choices(), set),
         Control::Search(get, set) => dropdown(e.id, p, get(s), search_choices(), set),
+        Control::MainDisplay(get, set) => dropdown(e.id, p, get(s), main_display_choices(), set),
         Control::City(get, set) => {
             let city = get(s).trim().to_string();
             h_flex()
@@ -690,6 +728,7 @@ fn inert_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         Control::AppsWhere(get, _) => label(apps_where_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Search(get, _) => label(search_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::City(..) => v_flex().into_any_element(),
+        Control::MainDisplay(get, _) => label(main_display_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
     }
 }
 
@@ -818,7 +857,7 @@ mod tests {
         assert_eq!(secs, Section::ALL.to_vec(), "an empty section would be a heading with nothing under it");
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
-        assert_eq!(ids(Section::General), ["dock_enabled", "dock_reserve", "dock_size", "dock_side_tall", "dock_autohide", "dock_autohide_windows", "dock_opaque", "dock_adaptive_tone", "dock_performance", "dock_show_desktop", "dock_tray_compact", "dock_pins_left", "dock_labels", "dock_tray_two_rows", "dock_all_monitors", "dock_magnify", "dock_lively", "dock_lock_icons", "dock_scroll_volume", "dock_start_grow"]);
+        assert_eq!(ids(Section::General), ["dock_enabled", "dock_reserve", "dock_size", "dock_side_tall", "dock_autohide", "dock_autohide_windows", "dock_opaque", "dock_adaptive_tone", "dock_performance", "dock_show_desktop", "dock_tray_compact", "dock_pins_left", "dock_labels", "dock_tray_two_rows", "dock_all_monitors", "dock_main_display", "dock_magnify", "dock_lively", "dock_lock_icons", "dock_scroll_volume", "dock_start_grow"]);
         assert_eq!(ids(Section::Left), ["dock_own_start", "dock_start_recommended", "dock_search", "dock_search_hypersearch", "dock_weather_city"]);
         assert_eq!(ids(Section::Middle), ["dock_hover_previews", "dock_app_menu", "dock_thin_when_maximized", "dock_apps_where", "dock_hide_places", "dock_running_divider", "dock_ignored_apps"]);
         assert_eq!(ids(Section::Right), ["dock_own_control_centre", "dock_own_calendar", "dock_own_notifications"]);
@@ -890,6 +929,7 @@ mod tests {
             Control::Magnify(get, set) => set(s, magnify_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::AppsWhere(get, set) => set(s, apps_where_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Search(get, set) => set(s, search_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
+            Control::MainDisplay(get, set) => set(s, if get(s) == 2 { 0 } else { 2 }),
             Control::City(get, set) => {
                 assert_ne!(get(s), "Erzincan");
                 set(s, "Erzincan".to_string());

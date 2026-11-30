@@ -141,7 +141,7 @@ pub fn bench_dir() -> PathBuf {
 
 /// rustyfiles itself, started fresh with its own settings folder.
 pub fn rustyfiles_app() -> App {
-    let exe = std::env::current_exe().map(|p| p.with_file_name("rustyfiles.exe")).unwrap_or_default();
+    let exe = rf_win::app_exe_beside_me().unwrap_or_default();
     let cfg = bench_dir().join("rustyfiles-settings");
     App {
         kind: AppKind::Rustyfiles,

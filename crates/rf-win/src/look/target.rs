@@ -120,20 +120,37 @@ pub fn selected_path(kind: TargetKind, hwnd: isize) -> Option<PathBuf> {
 /// The folder an Explorer window shows (a file-system folder only) and the item selected in it (issue 37). COM must be started
 /// on the calling thread.
 pub fn explorer_place(hwnd: isize) -> Option<crate::explorer_catch::Caught> {
+    match explorer_place_state(hwnd) {
+        PlaceState::Ready(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// What an Explorer window shows, as far as can be told yet (Stephen's patch): a file-system folder, a place that is none (This
+/// PC, Home, Control Panel), or nothing yet (its view is still being made).
+pub enum PlaceState {
+    Ready(crate::explorer_catch::Caught),
+    NotAFolder,
+    NotYet,
+}
+
+pub fn explorer_place_state(hwnd: isize) -> PlaceState {
     use windows::Win32::UI::Shell::{IFolderView, IPersistFolder2, SHGetNameFromIDList};
-    let windows: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }.ok()?;
-    let browser = explorer_browser(&windows, HWND(hwnd as *mut _))?;
-    let view = unsafe { browser.QueryActiveShellView() }.ok()?;
-    let fv: IFolderView = view.cast().ok()?;
-    let pf: IPersistFolder2 = unsafe { fv.GetFolder() }.ok()?;
-    let pidl = unsafe { pf.GetCurFolder() }.ok()?;
+    let Ok(windows) = (unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) }) else { return PlaceState::NotYet };
+    let Some(browser) = explorer_browser(&windows, HWND(hwnd as *mut _)) else { return PlaceState::NotYet };
+    let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else { return PlaceState::NotYet };
+    let Ok(fv) = view.cast::<IFolderView>() else { return PlaceState::NotYet };
+    let Ok(pf) = (unsafe { fv.GetFolder::<IPersistFolder2>() }) else { return PlaceState::NotYet };
+    let Ok(pidl) = (unsafe { pf.GetCurFolder() }) else { return PlaceState::NotYet };
     let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) };
     unsafe { CoTaskMemFree(Some(pidl as *const _)) };
-    let name = name.ok()?;
+    let Ok(name) = name else { return PlaceState::NotAFolder };
     let folder = unsafe { name.to_string() }.ok();
     unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
-    let folder = PathBuf::from(folder.filter(|s| !s.is_empty())?);
-    Some(crate::explorer_catch::Caught { folder, selected: first_selected(&view) })
+    match folder.filter(|s| !s.is_empty()) {
+        Some(f) => PlaceState::Ready(crate::explorer_catch::Caught { folder: PathBuf::from(f), selected: first_selected(&view) }),
+        None => PlaceState::NotAFolder,
+    }
 }
 
 /// The first selected item of a shell view, as a path.

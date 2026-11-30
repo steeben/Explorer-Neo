@@ -431,7 +431,7 @@ impl Render for PreviewView {
                     .child(body)
                     .children(notes_box)
                     .child(footer)
-                    .with_animation("organizer-preview-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mt(px(10. * (1. - t)))),
+                    .with_animation("organizer-preview-in", crate::motion::enter(crate::motion::LARGE), |el, t| el.opacity(t).mt(px(10. * (1. - t)))),
             )
     }
 }

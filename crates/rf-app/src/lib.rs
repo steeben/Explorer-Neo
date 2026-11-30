@@ -9,6 +9,9 @@ pub mod bench;
 mod fast_start;
 mod bench_view;
 mod donate;
+mod explorer_pins;
+mod motion;
+mod twotone;
 mod ferry;
 mod addons;
 mod addons_page;
@@ -185,7 +188,13 @@ pub(crate) fn install_panic_log() {
 }
 
 /// Whether rustyfiles is registered as the default file manager (HKCU).
+// (Stephen's patch: the archives' own icon)
+mod archive_icon;
+// (Stephen's patch: the Developer page's window of glass values)
+mod glass_lab;
 pub static DEFAULT_FM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Stephen's patch: Win+E opens rustyfiles (its own switch, beside the default file manager's).
+pub static DEFAULT_WIN_E: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// rustyfiles answers other apps' Open/Save dialogs (registry state, read off the UI thread).
 pub static FILE_DIALOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -353,6 +362,19 @@ mod grant_tests {
 }
 
 /// Opens a rustyfiles window. `start = None` restores the session (first window) or opens Home.
+/// Stephen's patch: a tab pulled off a window: a new window for `start`, as large as the one it came from (`full`), with the pointer
+/// (`at`, the screen's logical pixels) over its first tab. It is made at its size at once (Windows' own opening of a window is its
+/// animation; one that was resized at every frame flickered); the caller moves it with the pointer while the button is held. Gives the
+/// new window's handle.
+pub fn tear_off_window(start: Location, at: Point<Pixels>, full: Size<Pixels>, cx: &mut App) -> Option<isize> {
+    let origin = point(at.x - px(TEAR_GRAB.0), at.y - px(TEAR_GRAB.1));
+    let h = open_main_window_handle(Some(start), None, Some(WindowBounds::Windowed(Bounds::new(origin, full))), cx)?;
+    h.update(cx, |_, w, _| look::window::hwnd_of(w)).ok().filter(|h| *h != 0)
+}
+
+/// Where the pointer holds a torn-off window (logical px from its top-left corner): over its first tab.
+pub const TEAR_GRAB: (f32, f32) = (120.0, 22.0);
+
 pub fn open_main_window(
     start: Option<Location>,
     ipc: Option<futures::channel::mpsc::UnboundedReceiver<String>>,
@@ -394,6 +416,7 @@ fn open_main_window_handle(
     bounds: Option<WindowBounds>,
     cx: &mut App,
 ) -> Option<AnyWindowHandle> {
+    archive_icon::refresh_once();
     let (bounds, display_id) = match bounds {
         Some(bounds) => (bounds, None),
         None => {
@@ -760,6 +783,7 @@ pub fn main() {
             }
         }
         FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES), std::sync::atomic::Ordering::Relaxed);
+        DEFAULT_WIN_E.store(rf_win::default_fm::win_e_enabled(rf_win::default_fm::CLASSES), std::sync::atomic::Ordering::Relaxed);
         DEFAULT_FM.store(
             rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES),
             std::sync::atomic::Ordering::Relaxed,
@@ -997,6 +1021,8 @@ pub fn main() {
             dock::control::start_if_wanted(cx.global::<settings::Settings>());
             // Win+E for the default file manager while no dock takes it (issue 44: Windows' newer Win+E skips the registry)
             shell::keylayer::watch_main(cx);
+            // the sidebar's pins follow File Explorer's Quick Access (Stephen's patch)
+            explorer_pins::start(cx);
         }
         // updates from GitHub Releases (installed copies only)
         installer::set_beta_updates(cx.global::<settings::Settings>().beta_updates);

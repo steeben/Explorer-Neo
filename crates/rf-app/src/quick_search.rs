@@ -851,7 +851,15 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
             hits.push((s - depth * 4, p));
         }
     };
-    for (root, state, _, _) in status {
+    // (Stephen's patch: through a running Everything, when the user asked for it; its hits ranked as the index's are)
+    let by_everything = crate::settings::use_everything().then(|| rf_win::everything::search(query.trim(), None, false, 2000)).flatten();
+    if let Some(found) = &by_everything {
+        index_building = false;
+        for p in found {
+            add(p.clone(), &mut hits);
+        }
+    }
+    for (root, state, _, _) in status.into_iter().filter(|_| by_everything.is_none()) {
         match state {
             rf_win::indexer::State::Ready => {}
             rf_win::indexer::State::Building => {
@@ -1311,9 +1319,14 @@ impl Render for QuickSearch {
         }
         // over glass a wash, or the plain fill until the glass runs (never a see-through window with nothing behind it)
         let fill = self.glass.as_ref().map(|g| crate::glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| crate::theme::popup_fill(&p));
+        // (Stephen's patch: with the main windows on Acrylic, HyperSearch has the file list's look over its Acrylic: the window's
+        // darkness, and the list's own wash over it, as the Backdrop lab set them)
+        let (acr_window, acr_list) = crate::theme::acrylic_layers(&p);
+        let fill = fill.or(acr_window);
         v_flex()
             .size_full()
             .when_some(fill, |d, f| d.bg(f))
+            .when_some(acr_list, |d, f| d.relative().child(div().absolute().inset_0().bg(f)))
             .text_color(p.text)
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                 let m = &ev.keystroke.modifiers;

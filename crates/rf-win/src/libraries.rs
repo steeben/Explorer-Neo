@@ -39,6 +39,24 @@ fn display(item: &IShellItem, sigdn: windows::Win32::UI::Shell::SIGDN) -> Option
     }
 }
 
+/// The Pictures library's file: Explorer's Gallery shows the folders of this library ("Gallery locations"), so whoever reads and
+/// changes it shows and changes what Explorer's Gallery has (Stephen's patch).
+pub fn pictures_file() -> Option<PathBuf> {
+    libraries_dir().map(|d| d.join("Pictures.library-ms")).filter(|f| f.exists())
+}
+
+/// Windows' own dialog for the folders of a library (add, remove), as Explorer's "Manage collection" opens it for the Gallery. It
+/// writes the library file itself. Blocking until it is closed: on the shell thread, with its window as `owner`.
+pub fn manage(file: &std::path::Path, owner: windows::Win32::Foundation::HWND, title: &str, instruction: &str) -> bool {
+    use windows::Win32::UI::Shell::{LMD_DEFAULT, SHShowManageLibraryUI};
+    ensure_com();
+    let (w, t, i) = (wide(file), wide(title), wide(instruction));
+    unsafe {
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None) else { return false };
+        SHShowManageLibraryUI(&item, owner, PCWSTR(t.as_ptr()), PCWSTR(i.as_ptr()), LMD_DEFAULT).is_ok()
+    }
+}
+
 /// Loads one library file.
 pub fn load(file: &std::path::Path) -> Option<Library> {
     ensure_com();

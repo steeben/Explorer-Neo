@@ -66,6 +66,8 @@ pub fn displays() -> Vec<Display> {
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut v as *mut Vec<Display> as isize));
     }
+    // (Stephen's patch: the main dock can be on another display than Windows' primary one)
+    super::home::apply(&mut v, |d| d.info.rect.left, |d| &mut d.primary);
     order(&mut v);
     v
 }

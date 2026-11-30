@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::statefile::ShellStateFile;
 
 pub const HOST_FILE: &str = "rustyfiles.exe";
+pub const PUBLISHED_HOST_FILE: &str = "explorer_neo.exe";
 
 /// The folder holding `shell-state.json`: `--state-dir`, else `RUSTYFILES_CONFIG_DIR` (tests, portable use),
 /// else `%APPDATA%\rustyfiles`, the same place the app keeps its settings.
@@ -45,7 +46,11 @@ pub fn host_exe(arg: Option<&Path>, state: &ShellStateFile, current_exe: Option<
     if let Some(p) = state.host_exe() {
         return PathBuf::from(p);
     }
-    current_exe.and_then(Path::parent).map(|d| d.join(HOST_FILE)).unwrap_or_else(|| PathBuf::from(HOST_FILE))
+    // (Stephen's patch: a published copy's program is explorer_neo.exe; a build's is rustyfiles.exe)
+    current_exe
+        .and_then(Path::parent)
+        .map(|d| [PUBLISHED_HOST_FILE, HOST_FILE].iter().map(|n| d.join(n)).find(|p| p.exists()).unwrap_or_else(|| d.join(HOST_FILE)))
+        .unwrap_or_else(|| PathBuf::from(HOST_FILE))
 }
 
 #[cfg(test)]

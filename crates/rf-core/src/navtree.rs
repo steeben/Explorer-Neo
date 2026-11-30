@@ -32,6 +32,10 @@ pub enum RootKind {
     Removable,
     Network,
     Optical,
+    /// A cloud folder (OneDrive, Google Drive...) at the top of the tree, as in Explorer's navigation pane (Stephen's patch).
+    Cloud,
+    /// A phone or tablet linked through Phone Link (its Cross Device folder), in the Devices section (Stephen's patch).
+    Device,
 }
 
 #[derive(Clone, Debug)]

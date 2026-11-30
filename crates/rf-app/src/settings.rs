@@ -29,6 +29,9 @@ pub enum IconThemePref {
     #[default]
     Windows,
     Freedesktop,
+    /// Stephen's patch: the pictures rustyfiles itself drew before the Windows look brought Windows' own: its line glyphs on the
+    /// command bar, in the menus, the sidebar and the tabs, whatever the look.
+    Rustyfiles,
     /// Value written by the discarded local XP build. Kept so that settings file still loads; behaves like `Windows`.
     #[serde(other)]
     Legacy,
@@ -336,8 +339,8 @@ pub enum ArchiveOpen {
 pub enum QuickCompress {
     /// A click only opens the submenu, as before.
     Menu,
-    #[default]
     Zip,
+    #[default]
     SevenZ,
     TarZst,
     TarGz,
@@ -366,6 +369,29 @@ pub struct MenuPrefs {
     /// this on the classic entry is the one kept, else the new one, as Windows' own first menu shows it. A user on Discord,
     /// 2026-11-24: "Only one item should be present, and we need a switch to select the preference (classic vs. modern)".
     pub prefer_classic_commands: bool,
+    /// Shell extensions pinned into the menu itself, by their names (Stephen's patch; the rest stay under "More extensions").
+    pub pinned_ext: Vec<String>,
+    /// Stephen's patch, Windows 11's own "Context menu" settings (Settings > Personalization > Context menu), for the Windows look:
+    /// "Print" in the menu of a file.
+    pub print: bool,
+    /// Rotate left and right for pictures.
+    pub rotate_image: bool,
+    /// The extensions not pinned into the menu are under "App extensions" (off: not in the menu at all).
+    pub ext_submenu: bool,
+    /// Cut, copy, paste, rename, share and delete as rows of the menu instead of the row of buttons at its top.
+    pub inline_primary: bool,
+    /// "Customize menu" at the bottom of the menu (opens these settings).
+    pub show_customize: bool,
+    /// "Show more options" at the bottom of the menu (Windows' classic menu).
+    pub show_more_options: bool,
+    /// Stephen's patch: a right click opens the classic full menu at once, as Shift+right click does.
+    pub legacy: bool,
+    /// Properties at the very bottom of the menu.
+    pub properties_bottom: bool,
+    /// The extensions seen in menus so far, by name, for the settings' list of switches.
+    pub known_ext: Vec<String>,
+    /// The apps (package families) whose commands stand in the menu itself, as Windows' settings switch them.
+    pub pinned_apps: Vec<String>,
 }
 
 impl Default for MenuPrefs {
@@ -383,6 +409,18 @@ impl Default for MenuPrefs {
             send_to: true,
             shell_submenu: true,
             prefer_classic_commands: false,
+            pinned_ext: Vec::new(),
+            print: false,
+            rotate_image: true,
+            ext_submenu: true,
+            inline_primary: false,
+            show_customize: true,
+            show_more_options: true,
+            legacy: false,
+            // (Stephen's patch: Properties is the last row, as in Windows 11's own menu)
+            properties_bottom: true,
+            known_ext: Vec::new(),
+            pinned_apps: Vec::new(),
         }
     }
 }
@@ -524,6 +562,9 @@ pub struct Settings {
     pub explorer_sidebar_width: Option<f32>,
     /// Sidebar sections the user turned off ("drives", "cloud", "libraries", "network", "tags").
     pub sidebar_hidden: Vec<String>,
+    /// The sidebar's sections folded shut by a click on their heading ("pinned", "drives", "devices", "cloud", "libraries",
+    /// "network", "tags"). Stephen's patch.
+    pub sidebar_collapsed: Vec<String>,
     /// Folders of the user's own listed in the sidebar's Drives section after the drives (issue 408: a folder a phone is synced to,
     /// a share used every day).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -701,6 +742,9 @@ pub struct Settings {
     pub backdrop: BackdropPref,
     /// Background tint color (0xRRGGBB), `None` = the backdrop as is.
     pub tint: Option<u32>,
+    /// Stephen's patch: how strong the background colour is, 0..=100 (Settings > Appearance, under the colours). It lies over the whole
+    /// window and is mixed into the address row, the command bar and the selected tab at this strength.
+    pub tint_opacity: u8,
     pub background_image: Option<PathBuf>,
     /// 0.05 … 0.6
     pub background_opacity: f32,
@@ -743,6 +787,31 @@ pub struct Settings {
     /// over ours. A user on Discord, 2026-11-20.
     pub show_overlays: bool,
     pub show_checkboxes: bool,
+    /// Stephen's patch: every second row of the details list has a faint band behind it (zebra stripes).
+    pub row_stripes: bool,
+    /// Stephen's patch: a cloud file that is not on this PC (online only) is drawn faded, as a hidden file is. Off: it looks like any
+    /// other file (the sync status column and its badge still tell).
+    pub dim_cloud_files: bool,
+    /// Stephen's patch: the search box beside the address bar looks in the subfolders too (else in the open folder alone).
+    pub search_subfolders: bool,
+    /// Stephen's patch: names are looked up in a running Everything (voidtools) instead of rustyfiles' own index, when one answers.
+    pub use_everything: bool,
+    /// Stephen's patch: Settings > About > "Developer options" shows the Developer page (the Glass lab).
+    pub developer_options: bool,
+    /// Stephen's patch: the tab strip, the selected tab, the address bar and the command bar are blue inside a compressed folder.
+    pub colorize_archives: bool,
+    /// Stephen's patch: the order of the sidebar's sections (Settings > Sidebar, by their handles); a section not named keeps its
+    /// place after the named ones.
+    pub sidebar_order: Vec<String>,
+    /// Stephen's patch: what the sidebar's Libraries has besides its six folders (Settings > Sidebar): a Windows library's
+    /// `.library-ms` file or any folder.
+    pub extra_libraries: Vec<String>,
+    /// Stephen's patch: how much of each part of the window lies over the glass, 0..=100, by part (`glass_lab::AREAS`); a part not
+    /// named has the automatic wash.
+    pub glass_areas: std::collections::BTreeMap<String, u8>,
+    /// Stephen's patch: the same for the Acrylic backdrop: how much each part's own colour lies over the Acrylic, 0..=100 ("window":
+    /// how dark the whole window is over it); a part not named is as the theme has it.
+    pub acrylic_areas: std::collections::BTreeMap<String, u8>,
     pub single_click: ClickPref,
     pub open_folders_in_new_tab: bool,
     pub confirm_delete: DeletePref,
@@ -952,6 +1021,9 @@ pub struct Settings {
     /// A dock on every monitor, not only the primary one (on by default: the user asked for it; the dock itself is opt-in). The other
     /// monitors' docks hold the Start logo and search, the apps, and the clock and bell. Off, or with one monitor: the single dock of before.
     pub dock_all_monitors: bool,
+    /// The display the main dock is on (the tray, network and volume, notifications, weather): "left" or "right" for the leftmost or
+    /// rightmost monitor, empty for Windows' primary one (Stephen's patch, `rf_win::dock::home`).
+    pub dock_main_display: String,
     /// With a dock on every monitor: whether every dock shows every running app, or an app only where its window is.
     pub dock_apps_where: DockAppsWhere,
 
@@ -1049,6 +1121,7 @@ impl Default for Settings {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             explorer_sidebar_width: None,
             sidebar_hidden: Vec::new(),
+            sidebar_collapsed: Vec::new(),
             drive_places: Vec::new(),
             home_hidden: Vec::new(),
             recent_cleared_ms: 0,
@@ -1078,7 +1151,7 @@ impl Default for Settings {
             hidden_places: Vec::new(),
             accent_color: String::new(),
             open_rules: Vec::new(),
-            run_in_background: false,
+            run_in_background: true,
             show_perf_info: false,
             notify_long_ops: true,
             auto_update: true,
@@ -1102,9 +1175,10 @@ impl Default for Settings {
             focus_new_tab: false,
             new_tab_opens: NewTabOpens::Home,
             new_tab_address: false,
-            pages_in_new_tab: false,
+            pages_in_new_tab: true,
             item_hover_details: true,
-            launch_in_new_window: false,
+            // (Stephen's patch: a new window, as File Explorer opens one, unless turned off)
+            launch_in_new_window: true,
             sessions_in_this_window: false,
             dual_pane_new_tabs: false,
             dual_pane_vertical: true,
@@ -1115,7 +1189,8 @@ impl Default for Settings {
             icon_theme: IconThemePref::Windows,
             icon_theme_pack: String::new(),
             animations: AnimPref::System,
-            windows_file_explorer_theme: false,
+            // (Stephen's patch: the Windows File Explorer look is how the app starts out)
+            windows_file_explorer_theme: true,
             menu_material: MenuMaterial::default(),
             compact_window: false,
             compact_items: false,
@@ -1123,6 +1198,7 @@ impl Default for Settings {
             app_icon: None,
             backdrop: BackdropPref::Mica,
             tint: None,
+            tint_opacity: 22,
             background_image: None,
             background_opacity: 0.2,
             hg_frost: HG_DEFAULT[0],
@@ -1147,6 +1223,20 @@ impl Default for Settings {
             show_thumbnails: true,
             show_overlays: true,
             show_checkboxes: false,
+            row_stripes: true,
+            dim_cloud_files: false,
+            search_subfolders: true,
+            use_everything: false,
+            developer_options: false,
+            colorize_archives: true,
+            sidebar_order: Vec::new(),
+            extra_libraries: Vec::new(),
+            glass_areas: Default::default(),
+            // (Stephen's start: the sidebar and the bars covering the Acrylic more than the file list, and the window darker)
+            acrylic_areas: [("window", 70u8), ("list", 40), ("sidebar", 75), ("tabs", 75), ("address", 75), ("commandbar", 75), ("bars", 75)]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
             single_click: ClickPref::Never,
             open_folders_in_new_tab: false,
             confirm_delete: DeletePref::PermanentOnly,
@@ -1158,7 +1248,7 @@ impl Default for Settings {
             tab_shows_path: false,
             catch_explorer_windows: false,
             theme_folder: String::new(),
-            tab_terminal_button: true,
+            tab_terminal_button: false,
             preview_details: true,
             type_to_filter: false,
             double_click_up: true,
@@ -1166,7 +1256,7 @@ impl Default for Settings {
             select_previous_on_up: true,
             decimal_sizes: false,
             binary_prefixes: false,
-            calculate_folder_sizes: false,
+            calculate_folder_sizes: true,
             folder_size_on_disk: false,
             fast_file_ops: true,
             copy_verify: CopyVerify::Off,
@@ -1176,11 +1266,11 @@ impl Default for Settings {
             thumb_cache_mb: None,
             show_libraries: false,
             sidebar_drive_space: false,
-            sidebar_tree: false,
-            sidebar_tree_follow: true,
+            sidebar_tree: true,
+            sidebar_tree_follow: false,
             address_commands: true,
             browse_archives: true,
-            quick_compress: QuickCompress::Zip,
+            quick_compress: QuickCompress::SevenZ,
             archives_open_in: ArchiveOpen::Here,
             open_after_extract: false,
             search_index: true,
@@ -1239,6 +1329,7 @@ impl Default for Settings {
             dock_start_grow: true,
             dock_size: Default::default(),
             dock_all_monitors: true,
+            dock_main_display: String::new(),
             dock_apps_where: DockAppsWhere::All,
             // (the parts' own values: true, so the one switch `dock_enabled` brings them all; see `dock/parts.rs`)
             shell_desktop_cover: true,
@@ -1280,12 +1371,56 @@ static ICON_THEME: AtomicU8 = AtomicU8::new(0);
 static ICON_PACK: std::sync::OnceLock<parking_lot::RwLock<String>> = std::sync::OnceLock::new();
 /// The surface value (0..=100) the palette reads on every call, cheaper than the settings struct.
 static HG_SURFACE: AtomicU8 = AtomicU8::new(HG_DEFAULT[4]);
+
+/// Stephen's patch: the per-part glass washes (`Settings::glass_areas`), for the palette, which has no `App`.
+static GLASS_AREAS: parking_lot::RwLock<Vec<(String, u8)>> = parking_lot::RwLock::new(Vec::new());
+
+/// The wash of one part of the window over the glass (0..=100), when the Glass lab set one.
+pub fn glass_area(name: &str) -> Option<u8> {
+    GLASS_AREAS.read().iter().find(|(n, _)| n == name).map(|(_, v)| (*v).min(100))
+}
+
+/// The sidebar's sections, in the order they stand when none is chosen.
+pub const SIDEBAR_SECTIONS: [&str; 8] = ["home", "pinned", "drives", "devices", "libraries", "network", "tags", "recycle"];
+
+/// The sidebar's sections in the order chosen (`Settings::sidebar_order`), every section once.
+pub fn sidebar_order(chosen: &[String]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = chosen.iter().filter_map(|c| SIDEBAR_SECTIONS.iter().copied().find(|k| *k == c)).collect();
+    out.dedup();
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|k| seen.insert(*k));
+    for k in SIDEBAR_SECTIONS {
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// Stephen's patch: the Acrylic backdrop's washes (`Settings::acrylic_areas`), and whether the backdrop is Acrylic.
+static ACRYLIC_AREAS: parking_lot::RwLock<Vec<(String, u8)>> = parking_lot::RwLock::new(Vec::new());
+static ACRYLIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn acrylic_backdrop() -> bool {
+    ACRYLIC.load(Ordering::Relaxed)
+}
+
+pub fn acrylic_area(name: &str) -> Option<u8> {
+    ACRYLIC_AREAS.read().iter().find(|(n, _)| n == name).map(|(_, v)| (*v).min(100))
+}
 static SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The chosen material is one a Windows without materials can still give the MAIN window (Acrylic, HyperGlass): see
 /// [`main_window_only`].
 static MAIN_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static ANIM: AtomicU8 = AtomicU8::new(0);
+
+/// Stephen's patch: "Use an existing Everything install", for the searches that run off the UI thread.
+static USE_EVERYTHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn use_everything() -> bool {
+    USE_EVERYTHING.load(Ordering::Relaxed)
+}
 
 /// Whether UI animations play (Settings → Appearance → Animations; "System" follows Windows'
 /// Animation effects, read each time: it's one cheap call and may change while we run).
@@ -1344,6 +1479,13 @@ pub fn compact_window() -> bool {
 pub fn compact_items() -> bool {
     COMPACT_ITEMS.load(Ordering::Relaxed)
 }
+
+/// Stephen's patch: Settings > Appearance > Icon theme is "Rustyfiles": the app's own glyphs instead of Windows' pictures.
+pub fn own_glyphs() -> bool {
+    OWN_GLYPHS.load(Ordering::Relaxed)
+}
+
+static OWN_GLYPHS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn windows_file_explorer_theme() -> bool {
     WINDOWS_FILE_EXPLORER_THEME.load(Ordering::Relaxed)
@@ -1584,6 +1726,8 @@ impl Settings {
     }
 
     pub(crate) fn apply_side_effects(&self) {
+        rf_win::dock::home::set(&self.dock_main_display);
+        rf_win::dock::home::set_taskbar_hidden(self.shell_hide_taskbar);
         sync_name_index(self.name_index, &self.index_excluded, self.index_hard_drives);
         crate::i18n::set(self.language);
         crate::aliases::set(self.folder_aliases.clone());
@@ -1610,13 +1754,18 @@ impl Settings {
         MAIN_ONLY.store(main_window_only(self.backdrop), Ordering::Relaxed);
         // (the Dock's performance mode: no motion in the Dock's process, whatever the app's own setting)
         let dock_still = self.dock_performance && crate::background::DOCK_PROCESS.load(Ordering::Relaxed);
+        USE_EVERYTHING.store(self.use_everything, Ordering::Relaxed);
         ANIM.store(if dock_still { AnimPref::Off as u8 } else { self.animations as u8 }, Ordering::Relaxed);
         // HyperGlass: the engine redraws every glass window once when the look changes, and does nothing for the same look again
         HG_SURFACE.store(self.hg_surface.min(100), Ordering::Relaxed);
+        *GLASS_AREAS.write() = self.glass_areas.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        *ACRYLIC_AREAS.write() = self.acrylic_areas.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        ACRYLIC.store(self.backdrop == BackdropPref::Acrylic, Ordering::Relaxed);
         rf_win::glass::set_look(self.hyperglass_look());
         rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind);
         gpui_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
         WINDOWS_FILE_EXPLORER_THEME.store(self.windows_file_explorer_theme, Ordering::Relaxed);
+        OWN_GLYPHS.store(self.icon_theme == IconThemePref::Rustyfiles, Ordering::Relaxed);
         COMPACT_WINDOW.store(self.compact_window, Ordering::Relaxed);
         COMPACT_ITEMS.store(self.compact_items, Ordering::Relaxed);
         // (Windows' own menus shown by this process: the classic context menu, issue 211)
@@ -1637,7 +1786,7 @@ impl Settings {
         set_effective_dark(compute_effective_dark());
         ICON_THEME.store(match self.icon_theme {
             IconThemePref::Freedesktop => 2,
-            IconThemePref::Windows | IconThemePref::Legacy => 0,
+            IconThemePref::Windows | IconThemePref::Legacy | IconThemePref::Rustyfiles => 0,
         }, Ordering::Relaxed);
         *ICON_PACK.get_or_init(|| parking_lot::RwLock::new(String::new())).write() = self.icon_theme_pack.clone();
         // An explicit RUSTYFILES_RENDERER env var wins (debugging).
@@ -1942,7 +2091,7 @@ mod lenient_tests {
 
     #[test]
     fn windows_file_explorer_theme_defaults_off_and_round_trips() {
-        assert!(!Settings::default().windows_file_explorer_theme);
+        assert!(Settings::default().windows_file_explorer_theme);
         assert_eq!(Settings::default().sidebar_width, DEFAULT_SIDEBAR_WIDTH);
         assert_eq!(Settings::default().explorer_sidebar_width, None);
         assert_eq!(Settings::default().sidebar_width_for_explorer_look(), DEFAULT_EXPLORER_SIDEBAR_WIDTH);
@@ -1950,7 +2099,7 @@ mod lenient_tests {
             Settings { sidebar_width: 420., ..Default::default() }.sidebar_width_for_explorer_look(),
             420.
         );
-        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().windows_file_explorer_theme, "older settings files omit the new option");
+        assert!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().windows_file_explorer_theme, "a settings file without the option has the look, as a new one has");
 
         let enabled = Settings { windows_file_explorer_theme: true, explorer_sidebar_width: Some(410.), ..Default::default() };
         let text = toml::to_string_pretty(&enabled).unwrap();

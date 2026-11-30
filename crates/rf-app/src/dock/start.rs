@@ -292,7 +292,14 @@ fn load_or_seed_pins(apps: &[AppEntry]) -> Option<PinFile> {
     let path = pins_path();
     let loaded = path.as_ref().map_or(Loaded::Absent, |p| startpins::load_checked(p));
     match startpins::plan(loaded, !apps.is_empty()) {
-        Plan::Use(f) => Some(f),
+        // (Stephen's patch: the pins follow Windows' own Start, see `start_sync`)
+        Plan::Use(f) => {
+            let synced = super::start_sync::sync(f.clone(), apps, false);
+            if synced != f {
+                save_pins(synced.clone());
+            }
+            Some(synced)
+        }
         Plan::Wait => None,
         Plan::Seed { base, set_aside } => {
             if set_aside && let Some(p) = &path {
@@ -306,6 +313,7 @@ fn load_or_seed_pins(apps: &[AppEntry]) -> Option<PinFile> {
             }
             let taskbar = rf_win::dock::pins::read_pins_checked();
             let f = startpins::seeded_file(base, taskbar.as_deref(), apps)?;
+            let f = super::start_sync::sync(f, apps, true);
             save_pins(f.clone());
             Some(f)
         }
@@ -317,8 +325,19 @@ fn save_pins(file: PinFile) {
     let Some(path) = pins_path() else { return };
     let ticket = WRITER.ticket();
     std::thread::spawn(move || {
-        if let Err(e) = WRITER.write(ticket, &path, &file) {
-            log::warn!("start pins: cannot save {}: {e}", path.display());
+        match WRITER.write(ticket, &path, &file) {
+            Err(e) => log::warn!("start pins: cannot save {}: {e}", path.display()),
+            // (Stephen's patch: a pin or unpin of the panel reaches Windows' own Start)
+            Ok(true) => {
+                let apps = quick_search::apps();
+                let synced = super::start_sync::sync(file.clone(), &apps, false);
+                // (Windows had pins of its own since the last look: they are in the file too, for the next reading)
+                if synced != file {
+                    let t = WRITER.ticket();
+                    let _ = WRITER.write(t, &path, &synced);
+                }
+            }
+            Ok(false) => {}
         }
     });
 }
@@ -662,7 +681,8 @@ impl StartView {
                     let rows = startlist::rows(&v, turkish);
                     (v, rows)
                 });
-                let pins = if have_pins { None } else { load_or_seed_pins(&list) };
+                // (Stephen's patch: pins read before are read again when Windows' Start pins changed since)
+                let pins = if !have_pins || super::start_sync::windows_changed() { load_or_seed_pins(&list) } else { None };
                 // (a domain account's display name can take a moment to come from the server: not on the UI thread)
                 let user = (!have_user).then(rf_win::dock::power::display_name);
                 let avatar = want_avatar.map(rf_win::dock::startuser::account_picture);

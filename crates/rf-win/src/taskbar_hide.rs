@@ -209,6 +209,8 @@ impl HideWorld for RealWorld {
         unsafe {
             let _ = EnumDisplayMonitors(None, None, Some(mon_cb), LPARAM(&mut v as *mut Vec<MonitorGeom> as isize));
         }
+        // (Stephen's patch: the main dock's display counts as the primary one, see `dock::home`)
+        crate::dock::home::apply(&mut v, |m| m.rect[0], |m| &mut m.primary);
         v
     }
 

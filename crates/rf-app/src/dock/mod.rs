@@ -79,6 +79,7 @@ pub mod status_card;
 pub(crate) mod size_slider;
 mod search;
 mod start;
+mod start_sync;
 mod start_button;
 mod sys_menu;
 mod sysstate;

@@ -57,7 +57,7 @@ impl Default for LookSettings {
             look_topmost: true,
             look_show_in_taskbar: false,
             look_hold_to_close: true,
-            look_close_on_lost_focus: false,
+            look_close_on_lost_focus: true,
             look_show_reload: false,
             look_auto_reload: false,
             look_focus_on_open: false,

@@ -55,6 +55,21 @@ fn act(me: &Me, f: impl Fn(&mut FolderView, &mut Window, &mut Context<FolderView
     }
 }
 
+/// No line at the top, at the bottom or two in a row (Stephen's patch: rows taken out of the menu leave their lines behind).
+fn without_stray_lines(items: Vec<Item>) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::with_capacity(items.len());
+    for it in items {
+        if matches!(it, Item::Separator) && matches!(out.last(), None | Some(Item::Separator)) {
+            continue;
+        }
+        out.push(it);
+    }
+    while matches!(out.last(), Some(Item::Separator)) {
+        out.pop();
+    }
+    out
+}
+
 fn icon(l: L) -> MenuIcon {
     MenuIcon::Lucide(l)
 }
@@ -70,8 +85,10 @@ fn cursor() -> (i32, i32) {
 impl FolderView {
     /// Opens our context menu for the selection (or the folder background) at the mouse.
     pub fn show_context_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // (Stephen's patch: Settings > Context menu > "Use legacy menu": every right click is a Shift+right click)
+        let legacy = cx.global::<crate::settings::Settings>().menu.legacy;
         if matches!(self.location(), rf_core::history::Location::Shell { .. }) {
-            if shift_down() {
+            if shift_down() || legacy {
                 self.show_shell_folder_menu(background, cx);
             } else {
                 self.show_shell_fluent_menu(background, window, cx);
@@ -82,7 +99,7 @@ impl FolderView {
             use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
             GetKeyState(VK_SHIFT.0 as i32) < 0
         };
-        if shift {
+        if shift || legacy {
             // power users: the full classic Explorer menu (extended verbs)
             self.show_native_menu(background, cx);
             return;
@@ -98,11 +115,30 @@ impl FolderView {
         // opened with its height and then shrank.
         let more_key = more_kind(background, &items);
         let inline_more = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
-        let menu_view = if !inline_more && more_was_empty(&more_key) {
+        // (Stephen's patch: not in the Windows look, whose menu always ends with the same rows: a row that joins later rebuilt the
+        // open menu, and it flickered)
+        let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        // (the placeholders this menu opens with, for the view to know them: Stephen's patch)
+        let holders: Vec<SharedString> = if explorer_look {
+            fluent_menu::pinned_placeholders(&more_key)
+                .into_iter()
+                .filter_map(|i| match i {
+                    Item::Action { label, .. } | Item::Sub { label, .. } => Some(label),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let menu_view = if !inline_more && !explorer_look && more_was_empty(&more_key) {
             fluent_menu::show_context_holding(menu, window.mouse_position(), "more", window, cx)
         } else {
             fluent_menu::show_context(menu, window.mouse_position(), window, cx)
         };
+        if explorer_look {
+            let kind = more_key.clone();
+            menu_view.update(cx, |m, _| m.set_pin_kind(kind, holders));
+        }
 
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
@@ -531,25 +567,220 @@ impl FolderView {
             let d = target_dir.clone();
             v.push(Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())).hint("Ctrl+Shift+`"));
         }
+        // (Stephen's patch, after Windows 11's menu: Share and Properties close the app's own part, the shell's extensions follow under
+        // "More extensions", with the ones pinned from there standing right above it)
+        if explorer_theme {
+            if !in_archive {
+                v.push(Item::action(t!("Paylaş"), icon(L::Share2), act(me, |v, w, cx| v.share(w, cx))));
+            }
+            v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint("Alt+Enter"));
+        }
         v.push(Item::Separator);
         v.push(Item::Sub {
-            label: t!("Diğer seçenekleri göster").into(),
-            icon: icon(L::Ellipsis),
+            label: if explorer_theme { t!("More extensions").into() } else { t!("Diğer seçenekleri göster").into() },
+            icon: icon(if explorer_theme { L::LayoutGrid } else { L::Ellipsis }),
             items: Sub::Pending { key: "more", fallback: None },
             click: None,
         });
-        if explorer_theme {
-            v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint("Alt+Enter"));
-        }
         let mut quick = self.quick_clipboard(me, true);
         if explorer_theme {
-            quick.retain(|q| !matches!(q.icon, L::ClipboardPaste | L::Wrench));
+            quick.retain(|q| !matches!(q.icon, L::ClipboardPaste | L::Wrench | L::Share2));
         }
         if in_archive {
             // (Windows' share sheet needs real files)
             quick.retain(|q| q.icon != L::Share2);
         }
-        Menu { quick, items: v }
+        // (Stephen's patch) archives: Smart Extract at the bar's right end (extracted the smart way, the archive to the Recycle Bin)
+        let smart_extract = !in_archive && !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p));
+        if smart_extract {
+            let list = items.to_vec();
+            let view = me.clone();
+            quick.push(Quick::new(L::FolderOutput, crate::i18n::t("Extract"), true, move |_, cx| {
+                // (once it is out, the folder it became is selected in this window)
+                let view = view.clone();
+                crate::status_center::smart_extract(
+                    cx,
+                    list.clone(),
+                    Some(Box::new(move |dir, cx| {
+                        let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+                        let _ = view.update(cx, |v, cx| {
+                            if v.current_dir().is_some_and(|d| dir.parent() == Some(d.as_path())) {
+                                v.select_now(name.clone(), cx);
+                                // (the folder may come into the listing a moment later: asked again then)
+                                cx.spawn(async move |v, cx| {
+                                    cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                                    let _ = v.update(cx, |v, cx| v.select_now(name, cx));
+                                })
+                                .detach();
+                            }
+                        });
+                    })),
+                )
+            }));
+        }
+        let menu = Menu { quick, items: v };
+        if explorer_theme { self.windows_11_menu(me, menu, false, items, cx) } else { menu }
+    }
+
+    /// Stephen's patch: in the Windows look the menu has what Windows 11's has, set by its own "Context menu" settings (Settings >
+    /// Context menu): the app's own extra commands go, Print, Rotate, Send to, Copy as path and Create shortcut follow their switches,
+    /// the shell's extensions are "App extensions", and "Customize menu" and "Show more options" close it.
+    fn windows_11_menu(&self, me: &Me, menu: Menu, background: bool, items: &[PathBuf], cx: &mut Context<Self>) -> Menu {
+        let t = crate::i18n::t;
+        let mp = cx.global::<crate::settings::Settings>().menu.clone();
+        let Menu { mut quick, items: v } = menu;
+        // what Windows 11's menu does not have
+        let mut gone: Vec<&str> = vec![
+            t("Diğer panelde aç"),
+            t("Çoğalt"),
+            t("Kullanan programlar"),
+            t("Seçimle klasör oluştur"),
+            t("Disk kullanımını göster"),
+            t("Sürücüler bölümüne ekle"),
+            t("Sürücüler bölümünden kaldır"),
+            t("Takma ad ver"),
+            t("Takma adı düzenle"),
+            t("Aramada dizine alma"),
+            t("Klasörü düzleştir"),
+            t("HyperDownload ile indir"),
+            t("Etiketler"),
+            t("Rafa ekle"),
+            t("Ferry ile gönder"),
+            t("Toplu yeniden adlandır…"),
+            t("Diğer panele kopyala"),
+            t("Diğer panele taşı"),
+            t("Paylaş"),
+            t("Özellikler"),
+            t("Gizli öğeleri göster"),
+            t("Yolu kopyala"),
+            t("Bağlantıdan indir…"),
+            t("Klasörü düzenle"),
+            "Git",
+        ];
+        if background {
+            gone.push(t("Kenar çubuğuna sabitle"));
+        }
+        if !mp.rotate_image {
+            gone.extend([t("Sağa döndür"), t("Sola döndür")]);
+        }
+        if !mp.send_to {
+            gone.push(t("Gönder"));
+        }
+        if !mp.copy_path {
+            gone.push(t("Öğe yolunu kopyala"));
+        }
+        if !mp.create_shortcut {
+            gone.push(t("Kısayol oluştur"));
+        }
+        let label_of = |i: &Item| match i {
+            Item::Action { label, .. } | Item::Sub { label, .. } => Some(label.to_string()),
+            Item::Separator => None,
+        };
+        let is_more = |i: &Item| matches!(i, Item::Sub { items: Sub::Pending { key: "more", .. }, .. });
+        let mut out: Vec<Item> = Vec::new();
+        for it in v {
+            if label_of(&it).is_some_and(|l| gone.iter().any(|g| *g == l)) {
+                continue;
+            }
+            // ("Layout" is "View" in Windows 11's menu)
+            let it = match it {
+                Item::Sub { label, icon, items, click } if label.as_ref() == t("Sayfa düzeni") => Item::Sub { label: t("View").into(), icon, items, click },
+                other => other,
+            };
+            if is_more(&it) {
+                // the shell's extensions: "App extensions", as Windows 11 calls them; only where an app has commands for these items
+                // (known before the menu opens, so that the row is never taken out of the open menu)
+                let any_app = rf_win::pkgverbs::declared().iter().any(|d| rf_win::pkgverbs::applies(&d.types, items, background));
+                if !any_app {
+                    continue;
+                }
+                // (the pinned extensions of the last menu of this kind, greyed until they come: the menu keeps its size)
+                let holders = crate::fluent_menu::pinned_placeholders(&more_kind(background, items));
+                if !holders.is_empty() {
+                    if !matches!(out.last(), Some(Item::Separator) | None) {
+                        out.push(Item::Separator);
+                    }
+                    out.extend(holders);
+                }
+                let kind = more_kind(background, items);
+                if let Item::Sub { items, click, .. } = it {
+                    // (what it had the last time, greyed, until its own come: no "Loading…")
+                    let items = match items {
+                        Sub::Pending { key, .. } => Sub::Pending { key, fallback: crate::fluent_menu::submenu_placeholders(&kind) },
+                        other => other,
+                    };
+                    out.push(Item::Sub { label: t("App extensions").into(), icon: icon(L::Blocks), items, click });
+                }
+                continue;
+            }
+            out.push(it);
+        }
+        // Print, for files (Windows' own "print" verb)
+        if mp.print && !background && !items.is_empty() && items.iter().all(|p| p.is_file()) {
+            let files = items.to_vec();
+            let print = Item::action(t("Print"), icon(L::Printer), move |_, _| {
+                let files = files.clone();
+                rf_win::sta::run(move |owner| {
+                    if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::Items(files), "print", cursor()) {
+                        log::warn!("print: {e:#}");
+                    }
+                });
+            });
+            let at = out.iter().position(|i| label_of(i).as_deref() == Some(t("Öğe yolunu kopyala"))).unwrap_or(out.len().min(1));
+            out.insert(at, print);
+        }
+        // Properties: with the app's own commands (Windows 11's place), or at the very bottom
+        let properties = if background {
+            Item::action(t("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.folder_properties(cx))).hint("Alt+Enter")
+        } else {
+            Item::action(t("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint("Alt+Enter")
+        };
+        if !mp.properties_bottom {
+            let at = out.iter().position(|i| is_more(i) || label_of(i).as_deref() == Some(t("App extensions"))).unwrap_or(out.len());
+            // (before the line above the extensions)
+            let at = if at > 0 && matches!(out.get(at - 1), Some(Item::Separator)) { at - 1 } else { at };
+            out.insert(at, properties.clone());
+        }
+        // the primary actions as rows of the menu
+        if mp.inline_primary && !quick.is_empty() {
+            let rows: Vec<Item> = quick
+                .drain(..)
+                .map(|q| {
+                    let name = q.tip.split("  (").next().unwrap_or("").trim().to_string();
+                    let hint = q.tip.split("  (").nth(1).map(|h| h.trim_end_matches(')').to_string());
+                    let run = q.run.clone();
+                    let item = Item::action(name, icon(q.icon), move |w, cx| run(w, cx)).enabled(q.enabled);
+                    match hint {
+                        Some(h) => item.hint(h),
+                        None => item,
+                    }
+                })
+                .collect();
+            let mut with = rows;
+            with.push(Item::Separator);
+            with.extend(out);
+            out = with;
+        }
+        // the bottom: Customize menu, Show more options (and Properties, when it goes last)
+        let mut tail: Vec<Item> = Vec::new();
+        if mp.show_customize {
+            // (Settings at its Context menu page, in a new tab of this window)
+            tail.push(Item::action(t("Customize menu"), icon(L::Settings2), act(me, |_, _, cx| {
+                crate::settings_view::open_page(crate::settings_view::Page::ContextMenu, cx);
+                cx.emit(FolderEvent::OpenInNewTab(Location::Settings));
+            })));
+        }
+        if mp.show_more_options {
+            tail.push(Item::action(t("Show more options"), icon(L::SquareArrowOutUpRight), act(me, move |v, _, cx| v.show_native_menu(background, cx))));
+        }
+        if mp.properties_bottom {
+            tail.push(properties);
+        }
+        if !tail.is_empty() {
+            out.push(Item::Separator);
+            out.extend(tail);
+        }
+        Menu { quick, items: without_stray_lines(out) }
     }
 
     fn background_menu(&self, me: &Me, dir: &std::path::Path, cx: &mut Context<Self>) -> Menu {
@@ -575,9 +806,7 @@ impl FolderView {
         let fallback = Rc::new(own_new_items(me));
         v.push(Item::Sub { label: t!("Yeni").into(), icon: icon(L::CirclePlus), items: Sub::Pending { key: "new", fallback: Some(fallback) }, click: None });
         let in_archive = crate::archive_view::split(dir).is_some() && !dir.exists();
-        if !in_archive {
-            v.push(Item::action(t!("Kısayol yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(rf_win::clipboard::has_files()));
-        }
+        // (Stephen's patch: no "Paste shortcut" in this menu; Explorer's has none either)
         // HyperDownload installed: a link downloaded into this folder (it was only in the command palette)
         if !in_archive && !rf_win::ftp::is_ftp(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
             v.push(Item::action(t!("Bağlantıdan indir…"), icon(L::Download), act(me, |v, w, cx| v.download_from_link(w, cx))));
@@ -616,7 +845,8 @@ impl FolderView {
         }
         v.push(Item::Separator);
         v.push(Item::Sub { label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
-        Menu { quick: self.quick_clipboard(me, false), items: v }
+        let menu = Menu { quick: self.quick_clipboard(me, false), items: v };
+        if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { self.windows_11_menu(me, menu, true, &[], cx) } else { menu }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.
@@ -765,6 +995,8 @@ pub enum BarMenu {
     More,
     /// Layout + view toggles; the flags are workspace state shown as check marks.
     View { dual: bool, shelf: bool },
+    /// Stephen's patch: the Gallery's folders: all of them or one, and Windows' dialog that adds and removes them.
+    Collection,
 }
 
 impl FolderView {
@@ -871,6 +1103,61 @@ impl FolderView {
                     ("", Item::action(t!("Çıkış"), icon(L::LogOut), |_, cx| cx.defer(crate::background::quit_all))),
                 ];
                 crate::fluent_menu::without_stray_separators(keyed.into_iter().filter(|(k, _)| k.is_empty() || !on_bar(k)).map(|(_, it)| it).collect())
+            }
+            BarMenu::Collection => {
+                let Location::Library { file, .. } = self.location().clone() else { return };
+                let folders = self.places.read(cx).libraries.iter().find(|l| l.file == file).map(|l| l.folders.clone()).unwrap_or_default();
+                let now = self.gallery_source.clone();
+                let pick = |source: Option<PathBuf>| {
+                    act(&me, move |v, _, cx| {
+                        v.gallery_source = source.clone();
+                        v.refresh(cx)
+                    })
+                };
+                let mut v = vec![Item::action(crate::i18n::t("Show all"), icon(L::Images), pick(None)).checked(now.is_none()), Item::Separator];
+                // (two folders of one name are told apart by the folder they are in: "Pictures (OneDrive)")
+                for f in &folders {
+                    let name = rf_core::history::display_name(f);
+                    let twice = folders.iter().filter(|o| rf_core::history::display_name(o) == name).count() > 1;
+                    // (a phone's folder is under its "storage": the phone's name tells it apart, "DCIM (OnePlus 15)")
+                    let up = f.parent().map(|up| if up.file_name().is_some_and(|n| n.eq_ignore_ascii_case("storage")) { up.parent().unwrap_or(up) } else { up });
+                    let label = match up.filter(|_| twice) {
+                        Some(up) => format!("{name} ({})", rf_core::history::display_name(up)),
+                        None => name,
+                    };
+                    let on = now.as_ref().is_some_and(|n| n.as_os_str().eq_ignore_ascii_case(f.as_os_str()));
+                    // (in the Windows look, Windows' own picture of the folder)
+                    let picture = explorer_theme.then(|| self.images.update(cx, |c, cx| c.shell_icon_ui(&f.to_string_lossy(), 16, cx))).flatten();
+                    v.push(Item::action(label, picture.map_or(icon(L::Folder), MenuIcon::Image), pick(Some(f.clone()))).checked(on));
+                }
+                v.push(Item::Separator);
+                let places = self.places.clone();
+                let view = me.clone();
+                v.push(Item::action(crate::i18n::t("Manage collection"), icon(L::FolderCog), move |_, cx| {
+                    let (tx, rx) = futures::channel::oneshot::channel::<bool>();
+                    let file = file.clone();
+                    let (title, text) = (
+                        crate::i18n::t("Gallery Locations").to_string(),
+                        crate::i18n::t("Choose which folders to see in Gallery").to_string(),
+                    );
+                    rf_win::sta::run(move |owner| {
+                        let _ = tx.send(rf_win::libraries::manage(&file, owner, &title, &text));
+                    });
+                    let (places, view) = (places.clone(), view.clone());
+                    cx.spawn(async move |cx| {
+                        let _ = rx.await;
+                        // the library was written by Windows: the places read it again, and the Gallery lists what it has now
+                        let _ = cx.update(|cx| {
+                            places.update(cx, |p, cx| p.refresh(cx));
+                            let _ = view.update(cx, |v, cx| {
+                                v.gallery_source = None;
+                                v.refresh(cx)
+                            });
+                        });
+                    })
+                    .detach();
+                }));
+                v
             }
             BarMenu::Sort => {
                 // Files' layout: Sort ▸ / Group ▸, then the folder/file order; these apply to
@@ -1222,6 +1509,7 @@ type OwnProgram = (String, Option<rf_win::thumbs::Bgra>);
 /// A packaged app's command for the menu, with its icon read on the worker.
 struct Packaged {
     id: usize,
+    family: String,
     title: String,
     icon: Option<rf_win::thumbs::Bgra>,
     enabled: bool,
@@ -1234,18 +1522,33 @@ fn packaged_commands(shown: Vec<rf_win::pkgverbs::Shown>) -> Vec<Packaged> {
         .into_iter()
         .map(|s| Packaged {
             id: s.id,
+            family: s.family,
             // (the menu marks no access keys: "&Open in Terminal" is "Open in Terminal")
             title: s.title.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&"),
-            icon: s.icon.and_then(|p| rf_win::thumbs::get_image(&p, 32, rf_win::thumbs::Kind::Icon).ok()),
+            // (an icon by its number in a file, "app.dll,-103", is that icon; the file's own icon only when it has no number)
+            icon: match (s.icon, s.icon_index) {
+                (Some(p), Some(i)) => rf_win::dock::icons::extract_resource(&p, i, 32).or_else(|| rf_win::thumbs::get_image(&p, 32, rf_win::thumbs::Kind::Icon).ok()),
+                // (a picture file named as the icon, "nvidia.png", is the picture itself, not the picture file's type icon)
+                (Some(p), None) if is_picture_file(&p) => rf_win::thumbs::get_image(&p, 32, rf_win::thumbs::Kind::Thumbnail).ok(),
+                (Some(p), None) => rf_win::thumbs::get_image(&p, 32, rf_win::thumbs::Kind::Icon).ok(),
+                _ => None,
+            },
             enabled: s.enabled,
             sub: packaged_commands(s.sub),
         })
         .collect()
 }
 
+/// A picture file (Custom Context Menu lets its commands have a PNG as their icon).
+fn is_picture_file(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|e| ["png", "jpg", "jpeg", "bmp", "gif", "webp", "ico", "svg"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
     cmds.into_iter()
         .map(|c| {
+            // (Stephen's patch: which app a row is, for the menu's pins by app, as Windows' settings have them)
+            crate::fluent_menu::note_ext_family(&c.title, &c.family);
             let picture = c.icon.as_ref().and_then(crate::image_cache::to_render_image).map(MenuIcon::Image).unwrap_or_else(|| icon(L::Package));
             if c.sub.is_empty() {
                 let id = c.id;

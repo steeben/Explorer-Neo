@@ -502,7 +502,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Op
         let card = card(ops, p, v);
         col = col.child(if animate {
             // slides up and fades in once (the id is the operation's, so a redraw does not restart it)
-            card.with_animation(("card-in", v.id as usize), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
+            card.with_animation(("card-in", v.id as usize), crate::motion::enter(crate::motion::PANE), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
         } else {
             card.into_any_element()
         });

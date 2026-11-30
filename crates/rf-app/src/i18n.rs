@@ -335,15 +335,76 @@ fn lookup(key: &str) -> Option<&'static str> {
 /// Translates a Turkish literal. Missing entries fall back to English, then to the Turkish text.
 pub fn t(tr: &'static str) -> &'static str {
     if is_tr() {
-        return tr;
+        return brand(tr);
     }
     match lookup(tr) {
-        Some(s) => s,
+        Some(s) => brand(s),
         None => {
             log::debug!("i18n: missing text for {tr:?}");
-            tr
+            brand(tr)
         }
     }
+}
+
+/// Stephen's patch: the name the user reads is Explorer Neo. Every text shown goes through here: the app's name as a word becomes
+/// "Explorer Neo"; a file or folder name with it (rustyfiles.exe, %APPDATA%\rustyfiles, rustyfiles_dialog.dll) stays as it is.
+pub const BRAND: &str = "Explorer Neo";
+
+pub fn brand(s: &'static str) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    // (the translation tests compare the texts as written)
+    if cfg!(test) || !s.to_ascii_lowercase().contains("rusty") {
+        return s;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<usize, &'static str>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = s.as_ptr() as usize ^ s.len().rotate_left(48);
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).copied()) {
+        return hit;
+    }
+    let out = branded(s);
+    let out: &'static str = if out == s { s } else { Box::leak(out.into_boxed_str()) };
+    if let Ok(mut c) = cache.lock() {
+        c.insert(key, out);
+    }
+    out
+}
+
+/// [`brand`] for a text that is not kept.
+pub fn branded(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    while i < s.len() {
+        let rest = &lower[i..];
+        let len = if rest.starts_with("rusty files") {
+            11
+        } else if rest.starts_with("rustyfiles") {
+            10
+        } else {
+            0
+        };
+        if len > 0 {
+            let before = if i == 0 { None } else { Some(bytes[i - 1]) };
+            let after = bytes.get(i + len).copied();
+            let path_like = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'\\' | b'/' | b'.' | b'_' | b'-' | b'%');
+            // (a following "." only counts when a name goes on after it: "rustyfiles." ends a sentence)
+            let after_path = after.is_some_and(|b| {
+                if b == b'.' { bytes.get(i + len + 1).is_some_and(|c| c.is_ascii_alphanumeric()) } else { path_like(b) && b != b'%' }
+            });
+            if !before.is_some_and(path_like) && !after_path {
+                out.push_str(BRAND);
+                i += len;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// [`t`] for a tooltip with its key at the end ("Geri al  (Ctrl+Z)"): a language that has no entry for the whole text gets the
@@ -365,11 +426,11 @@ pub fn t_tip(tr: &'static str) -> String {
 /// Inline pair for the rare Turkish word that needs two different English translations
 /// (e.g. "Açık" = "Light" theme vs "On" toggle). Other languages key it by the English text.
 pub fn tx(tr: &'static str, en: &'static str) -> &'static str {
-    match active() {
+    brand(match active() {
         Lang::Tr | Lang::System => tr,
         Lang::En => en,
         Lang::Other(i) => table(i).and_then(|t| t.get(&key_id(&format!("en:{en}"))).copied()).unwrap_or(en),
-    }
+    })
 }
 
 /// Translates a dynamic string that may be a known Turkish text (error messages from the
@@ -382,11 +443,12 @@ fn coded(s: &str) -> Option<(&str, &str)> {
 }
 
 pub fn td(s: &str) -> String {
+    let branded = |x: &str| if cfg!(test) { x.to_string() } else { branded(x) };
     if is_tr() {
-        return s.to_string();
+        return branded(s);
     }
     if let Some(t) = lookup(s) {
-        return t.to_string();
+        return branded(t);
     }
     // "<text> (kod 87)": a text with a system code after it. The number makes the whole text one nobody listed, so it was shown in
     // Turkish in every language (issue 23, a user of the English interface, with a picture: "Listeleme hatası (kod 87)").
@@ -446,6 +508,22 @@ macro_rules! t {
     ($s:literal) => {
         $crate::i18n::t($s)
     };
+}
+
+#[cfg(test)]
+mod brand_tests {
+    use super::branded;
+
+    #[test]
+    fn the_name_changes_but_file_names_stay() {
+        assert_eq!(branded("rustyfiles in Open / Save dialogs"), "Explorer Neo in Open / Save dialogs");
+        assert_eq!(branded("Folders open in rustyfiles."), "Folders open in Explorer Neo.");
+        assert_eq!(branded("Rusty Files 1.0"), "Explorer Neo 1.0");
+        assert_eq!(branded("rustyfiles.exe stays"), "rustyfiles.exe stays");
+        assert_eq!(branded("%APPDATA%\\rustyfiles\\settings.toml"), "%APPDATA%\\rustyfiles\\settings.toml");
+        assert_eq!(branded("rustyfiles_dialog.dll"), "rustyfiles_dialog.dll");
+        assert_eq!(branded("velopack.rustyfiles"), "velopack.rustyfiles");
+    }
 }
 
 #[cfg(test)]

@@ -56,6 +56,11 @@ pub struct ImageCache {
     budget: usize,
     /// What the settings page shows about this cache (see `thumb_cache`).
     stats: Arc<crate::thumb_cache::CacheStats>,
+    /// Stephen's patch: the pictures asked for and not made yet (when), and the ones that came slowly enough to be revealed (when
+    /// they came: `crate::motion::thumb_reveal`); the key of the last picture looked up, for the tile that asked.
+    asked_at: HashMap<u64, std::time::Instant>,
+    revealed_at: HashMap<u64, std::time::Instant>,
+    last_key: Option<u64>,
     _task: Task<()>,
     _settings_sub: Subscription,
 }
@@ -195,6 +200,15 @@ impl ImageCache {
                     .update(cx, |c, cx| {
                         for r in batch {
                             crate::preview_trace::pool_answer(r.urgent, r.dropped, r.image.is_some(), r.waited, r.took);
+                            // (Stephen's patch: a picture that took long enough to be seen waiting is revealed; one that came at
+                            // once, from memory or the disk's cache, is simply there)
+                            if let Some(asked) = c.asked_at.remove(&r.key)
+                                && !r.dropped
+                                && r.image.is_some()
+                                && asked.elapsed() >= crate::motion::THUMB_INSTANT
+                            {
+                                c.revealed_at.insert(r.key, std::time::Instant::now());
+                            }
                             if r.dropped {
                                 c.map.remove(&r.key);
                                 // (and what was charged for it: a dropped pane picture is not asked for again once the
@@ -220,6 +234,8 @@ impl ImageCache {
                             };
                             c.map.insert(r.key, slot);
                         }
+                        // (the reveals that are over are forgotten)
+                        c.revealed_at.retain(|_, at| at.elapsed() < crate::motion::THUMB_IN);
                         c.evict_over_budget();
                         c.release_evicted(cx);
                         cx.notify();
@@ -253,6 +269,9 @@ impl ImageCache {
             evicted: Vec::new(),
             budget: crate::thumb_cache::budget(cx),
             stats,
+            asked_at: HashMap::new(),
+            revealed_at: HashMap::new(),
+            last_key: None,
             _task: task,
             _settings_sub: sub,
         }
@@ -300,6 +319,7 @@ impl ImageCache {
     }
 
     fn lookup(&mut self, key: u64, make: impl FnOnce() -> Request, is_thumb: bool) -> Option<Arc<RenderImage>> {
+        self.last_key = Some(key);
         if is_thumb {
             // every use refreshes recency, so on-screen images are the last to go
             self.tick += 1;
@@ -317,10 +337,19 @@ impl ImageCache {
             Some(Slot::Pending) | Some(Slot::Failed) => None,
             None => {
                 self.map.insert(key, Slot::Pending);
+                self.asked_at.insert(key, std::time::Instant::now());
                 self.pool.request(make());
                 None
             }
         }
+    }
+
+    /// Stephen's patch: of the picture looked up last, (when it was revealed, if it came slowly and is still coming in; whether it
+    /// is still being made).
+    pub fn last_reveal(&self) -> (Option<std::time::Instant>, bool) {
+        let Some(key) = self.last_key else { return (None, false) };
+        let revealed = self.revealed_at.get(&key).copied().filter(|at| at.elapsed() < crate::motion::THUMB_IN);
+        (revealed, matches!(self.map.get(&key), Some(Slot::Pending)))
     }
 
     /// Drops least recently used thumbnails until under budget (cheap check; the sort only
@@ -395,7 +424,12 @@ impl ImageCache {
         } else {
             key_of(&[&"ext", &&*e.ext, &size])
         };
-        let path = dir.join(&*e.name);
+        // (Stephen's patch: the picture every ordinary folder shares is asked of an empty folder of the app's own: asked of the first
+        // folder shown, it was that folder's own, with a preview of the pictures in it, and every folder got it)
+        let path = match (e.is_dir() && !unique).then(crate::icons::plain_folder).flatten() {
+            Some(plain) => PathBuf::from(plain),
+            None => dir.join(&*e.name),
+        };
         // Per-file icons (exe/lnk/…) are unbounded in number: keep them in the LRU too.
         let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), unique);
         self.evict_over_budget();
@@ -777,6 +811,7 @@ impl ImageCache {
         self.pool.clear();
         let map = &mut self.map;
         map.retain(|_, s| !matches!(s, Slot::Pending));
+        self.asked_at.clear();
         let mut freed = 0;
         self.thumb_use.retain(|k, (_, b)| {
             let keep = map.contains_key(k);

@@ -138,6 +138,8 @@ pub enum Pending {
 
 const W: f32 = 300.;
 const QUICK_H: f32 = 45.;
+/// The quick row with a name under each button (the Windows look's toolbar of four or more: Stephen's patch, after Windows 11).
+const QUICK_H_LABELED: f32 = 62.;
 const EDGE: f32 = 8.;
 const HOVER_DELAY: Duration = Duration::from_millis(220);
 
@@ -172,6 +174,64 @@ pub struct MenuView {
     glides: RefCell<BTreeMap<Vec<usize>, Glide>>,
     /// The scroll of each level's list (a level taller than the screen scrolls): a submenu opens beside its row where the row is now.
     scrolls: RefCell<Vec<ScrollHandle>>,
+    /// Stephen's patch: the shell's extensions ("more") as they came, and the menu's top level without the pinned ones (`apply_pins`).
+    more_all: Option<Rc<Vec<Item>>>,
+    root_base: Option<Rc<Vec<Item>>>,
+    /// When the menu opened, and when each submenu did (by the path of open rows that leads to it): the clock of their entrance
+    /// (`crate::motion`). On the menu, not on its windows: a level whose window is made again goes on, it does not come in twice.
+    born: Instant,
+    sub_since: RefCell<BTreeMap<Vec<usize>, Instant>>,
+    /// The kind of menu (for the pinned rows' cache) and the placeholder rows it opened with.
+    pin_kind: Option<String>,
+    placeholders: Vec<SharedString>,
+    /// Stephen's patch: rows that came into a level, or went from it, while the menu was open (by level): the level makes room for
+    /// them over `crate::motion::FAST` and they fade in (`Reveal`).
+    reveals: BTreeMap<usize, Reveal>,
+    /// Stephen's patch: a row of the last menu of this kind (`holder`) that was clicked before its own command came: the command
+    /// runs when it comes.
+    early: Option<SharedString>,
+}
+
+/// Rows that came into a level, or went from it, while the menu was open: one block of rows. The level is as high as it was at
+/// first and reaches its new height over `crate::motion::FAST`; its window follows (`LevelView`), and the rows that are new fade in.
+#[derive(Clone)]
+struct Reveal {
+    /// The open rows that lead to the level (another submenu at the same depth is not this one).
+    path: Vec<usize>,
+    /// The level's rows before the change (a second change in the same moment is one change with the first).
+    before: Rc<Vec<Item>>,
+    /// The block now: where it begins and how many rows it has.
+    at: usize,
+    came: usize,
+    /// The height of the rows that were in its place.
+    gone_h: f32,
+    /// Which rows of the block were not there before (they fade in; a row that only moved is shown as it is).
+    fresh: Vec<bool>,
+    since: Instant,
+}
+
+/// The same row for the eye: a line, or a row with the same name (its command and its picture may have come since).
+fn same_row(a: &Item, b: &Item) -> bool {
+    match (a, b) {
+        (Item::Separator, Item::Separator) => true,
+        (Item::Action { label: x, .. } | Item::Sub { label: x, .. }, Item::Action { label: y, .. } | Item::Sub { label: y, .. }) => x == y,
+        _ => false,
+    }
+}
+
+/// What changed between two lists of rows, as one block: (where it begins now, its rows now, the height of the rows that were
+/// there, which of its rows are new). `None` when the lists show the same rows.
+fn block_change(was: &[Item], now: &[Item], m: &Metrics) -> Option<(usize, usize, f32, Vec<bool>)> {
+    let pre = was.iter().zip(now).take_while(|(a, b)| same_row(a, b)).count();
+    let room = was.len().min(now.len()) - pre;
+    let suf = was.iter().rev().zip(now.iter().rev()).take_while(|(a, b)| same_row(a, b)).count().min(room);
+    let gone = &was[pre..was.len() - suf];
+    let came = &now[pre..now.len() - suf];
+    if gone.is_empty() && came.is_empty() {
+        return None;
+    }
+    let fresh = came.iter().map(|c| !gone.iter().any(|g| same_row(g, c))).collect();
+    Some((pre, came.len(), gone.iter().map(|i| i.height(m)).sum(), fresh))
 }
 
 /// Popup mode: each level is a borderless Acrylic window (the material of Windows 11 menus),
@@ -196,6 +256,15 @@ struct LevelKey {
     bounds: Bounds<Pixels>,
 }
 
+impl LevelKey {
+    /// Stephen's patch: the window that is there serves. It shows the same level in the same column of the screen; where it begins
+    /// and how high it is follow the menu in the window itself (`LevelView::render`), so rows that come or go never make it again
+    /// (a new window in the place of the old one was the flicker of an open menu).
+    fn same_window(&self, o: &LevelKey) -> bool {
+        self.path == o.path && self.bounds.origin.x == o.bounds.origin.x && self.bounds.size.width == o.bounds.size.width
+    }
+}
+
 type Wins = Rc<std::cell::RefCell<Vec<(AnyWindowHandle, LevelKey)>>>;
 
 /// How often an open pop-up menu is looked at from outside (`watch_orphan`).
@@ -217,6 +286,29 @@ impl Global for Host {}
 
 fn host(cx: &App) -> Option<HostState> {
     cx.try_global::<Host>().and_then(|h| h.0.clone())
+}
+
+thread_local! {
+    /// Stephen's patch: the button the open menu was opened from, and the button whose menu was closed last by a click outside it
+    /// (and when): that click is the one that pressed the button again, and the button closes the menu instead of opening it again.
+    static OPENER: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static CLOSED_BY: std::cell::Cell<Option<(&'static str, Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// For a button that opens a menu (`key` names it): whether this press only closes the menu (it is open, or the press itself just
+/// closed it). The caller opens its menu only when this is false, then calls [`opened_from`].
+pub fn toggle_closes(key: &'static str, window: &mut Window, cx: &mut App) -> bool {
+    if host(cx).is_some() && OPENER.with(|o| o.get()) == Some(key) {
+        close(window, cx);
+        return true;
+    }
+    let just = CLOSED_BY.with(|c| c.take()).is_some_and(|(k, at)| k == key && at.elapsed() < Duration::from_millis(350));
+    just
+}
+
+/// The menu just opened belongs to the button `key` (see [`toggle_closes`]).
+pub fn opened_from(key: &'static str) {
+    OPENER.with(|o| o.set(Some(key)));
 }
 
 /// Opens `menu` at `pos` (window coordinates), replacing any open menu.
@@ -261,9 +353,12 @@ fn show_ex(
     if host(cx).is_some() {
         close(window, cx);
     }
+    OPENER.with(|o| o.set(None));
     let material = cx.global::<crate::settings::Settings>().menu_material;
     let auto_liquid = auto_liquid.unwrap_or_else(|| crate::glass::liquid(crate::look::window::hwnd_of(window)));
     let (liquid, background) = material.resolve(auto_liquid, explorer_context, crate::settings::materials_available());
+    // (Stephen's patch: with the main windows on the custom Acrylic, the menu is on Acrylic too, with the same washes)
+    let (liquid, background) = if theme::popups_follow_acrylic() && !liquid { (false, theme::popup_material(false)) } else { (liquid, background) };
     let restore = window.focused(cx);
     let main = window.window_handle();
     let view = cx.new(|cx| MenuView {
@@ -280,11 +375,19 @@ fn show_ex(
         popup: None,
         liquid,
         explorer_context,
-        windows_icons: explorer_context || cx.global::<crate::settings::Settings>().menu_windows_icons,
+        windows_icons: (explorer_context || cx.global::<crate::settings::Settings>().menu_windows_icons) && !crate::settings::own_glyphs(),
         background,
         original_icons,
         glides: RefCell::new(BTreeMap::new()),
         scrolls: RefCell::new(Vec::new()),
+        more_all: None,
+        root_base: None,
+        born: Instant::now(),
+        sub_since: RefCell::new(BTreeMap::new()),
+        pin_kind: None,
+        placeholders: Vec::new(),
+        reveals: BTreeMap::new(),
+        early: None,
     });
     if let Some(key) = hold {
         view.update(cx, |m, _| m.hold_back(key));
@@ -469,7 +572,7 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
         crate::settings::ThemePref::Dark | crate::settings::ThemePref::Black => true,
         crate::settings::ThemePref::System => dark,
     };
-    let keep = have.iter().zip(&wanted).take_while(|(h, w)| h.1 == **w).count();
+    let keep = have.iter().zip(&wanted).take_while(|(h, w)| h.1.same_window(w)).count();
     let mut wins: Vec<(AnyWindowHandle, LevelKey)> = have[..keep].to_vec();
     // open the new ones first (so focus moves to a menu window, never to nothing), then drop
     // the stale ones
@@ -529,7 +632,7 @@ fn open_level(
                 crate::glass::keep_out_of_capture(h.hwnd.get());
             }
         }
-        cx.new(|cx| LevelView::new(view, level, liquid.then_some(dark), opaque, w, cx))
+        cx.new(|cx| LevelView::new(view, level, liquid.then_some(dark), opaque, bounds, w, cx))
     });
     match r {
         Ok(h) => Some(h.into()),
@@ -550,6 +653,11 @@ struct LevelView {
     glass: Option<PopupGlass>,
     _watch: Option<Task<()>>,
     _subs: Vec<Subscription>,
+    /// Stephen's patch: where the window was opened (its top, logical), the top and height it was last given, and its top on the
+    /// screen (physical) when it was opened: it is moved from there as its level's rows come and go.
+    opened_y: f32,
+    applied: (f32, f32),
+    base_top: Rc<std::cell::Cell<Option<i32>>>,
 }
 
 impl LevelView {
@@ -559,6 +667,7 @@ impl LevelView {
         level: usize,
         liquid: Option<bool>,
         opaque: bool,
+        bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -575,6 +684,9 @@ impl LevelView {
                     let ours: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
                     let active = cx.active_window();
                     if active.is_none_or(|a| !ours.contains(&a)) {
+                        if let Some(k) = OPENER.with(|o| o.take()) {
+                            CLOSED_BY.with(|c| c.set(Some((k, Instant::now()))));
+                        }
                         let _ = h.main.update(cx, |_, window, cx| close(window, cx));
                     }
                 });
@@ -586,7 +698,8 @@ impl LevelView {
         }
         let glass = liquid.map(|dark| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
         let watch = glass.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        Self { menu, level, opaque, focus, glass, _watch: watch, _subs: subs }
+        let (y, h) = (f32::from(bounds.origin.y), f32::from(bounds.size.height));
+        Self { menu, level, opaque, focus, glass, _watch: watch, _subs: subs, opened_y: y, applied: (y, h), base_top: Default::default() }
     }
 }
 
@@ -594,7 +707,35 @@ impl Render for LevelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
         let level = self.level;
-        let vh = f32::from(window.viewport_size().height);
+        // (Stephen's patch) the window follows its level as rows come and go: the same window, a little higher or lower at every
+        // frame of the reveal. The level's content is laid out for the height it will have, so nothing scrolls on the way.
+        let place = self.menu.read(cx).level_place(level);
+        let vh = place.map_or(f32::from(window.viewport_size().height), |(_, full)| full);
+        if let Some((want, _)) = place {
+            let (y, h) = (f32::from(want.origin.y), f32::from(want.size.height));
+            if (y - self.applied.0).abs() > 0.25 || (h - self.applied.1).abs() > 0.25 {
+                self.applied = (y, h);
+                let (y0, base) = (self.opened_y, self.base_top.clone());
+                let hwnd = crate::look::window::hwnd_of(window);
+                let s = window.scale_factor();
+                // In a task of its own, outside every update: Windows sends the new size to the window at once, and the toolkit
+                // can only take it when the app is not held (`gpui_windows::reentry`). Moved from inside a frame, the window grew
+                // and the toolkit never heard: the menu's fill stayed at the old height, with the bare window under it.
+                cx.spawn(async move |_, _| {
+                    if let Some((r, _)) = rf_win::window::rect(hwnd) {
+                        // (from where it was opened, not from where it is: no rounding adds up over the frames)
+                        let top0 = base.get().unwrap_or(r[1]);
+                        base.set(Some(top0));
+                        let top = top0 + ((y - y0) * s).round() as i32;
+                        rf_win::window::place_quietly(hwnd, [r[0], top, r[2], top + ((h * s).round() as i32).max(1)]);
+                    }
+                })
+                .detach();
+            }
+        }
+        if self.menu.read(cx).reveal_busy() {
+            window.request_animation_frame();
+        }
         let panel = self.menu.update(cx, |m, cx| {
             let levels = m.levels();
             levels.get(level).cloned().map(|items| m.render_level(level, &items, &p, Some(vh), cx))
@@ -603,12 +744,23 @@ impl Render for LevelView {
         if self.menu.read(cx).glide_busy(level) {
             window.request_animation_frame();
         }
+        // (Stephen's patch) the level comes in: a fade and a few pixels of travel, down for the menu, sideways for a submenu
+        let t = self.menu.read(cx).entrance(level);
+        if t < 1.0 {
+            window.request_animation_frame();
+        }
+        let off = px(-crate::motion::DROP * (1.0 - t));
+        let panel = panel.map(|panel| {
+            let d = div().size_full().relative().opacity(t).child(panel);
+            if level == 0 { d.top(off) } else { d.left(off) }
+        });
         // Solid menus take their colors from the theme.
         let surface = if self.opaque {
             div().size_full().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg()
         } else {
             let fill = self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| theme::popup_fill(&p));
-            div().size_full().when_some(fill, |d, f| d.bg(f))
+            let d = div().size_full().when_some(fill, |d, f| d.bg(f));
+            if self.glass.is_none() && theme::popups_follow_acrylic() { theme::with_acrylic_layers(&p, d) } else { d }
         };
         surface
             .track_focus(&self.focus)
@@ -700,18 +852,109 @@ fn level_height(items: &[Item], quick: bool, m: &Metrics) -> f32 {
 impl MenuView {
     /// Replaces the top-level items (a drop-down whose content arrives late).
     pub fn set_root(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        let before = self.levels();
         self.root = Rc::new(items);
         self.root_gen += 1;
         self.open.clear();
         self.hl = None;
         self.glides.borrow_mut().clear();
+        self.note_change(before);
         cx.notify();
+    }
+
+    /// Stephen's patch: the levels' rows changed (they were `before`): each level that shows other rows now makes room for them over
+    /// a moment instead of at once (`Reveal`). A change that follows another in the same moment is one change with it.
+    fn note_change(&mut self, before: Vec<Rc<Vec<Item>>>) {
+        if !crate::motion::enabled() {
+            return;
+        }
+        let m = liquid::metrics(self.liquid);
+        let after = self.levels();
+        for (lv, now) in after.iter().enumerate() {
+            let Some(was) = before.get(lv) else { break };
+            let path = self.open.get(..lv).unwrap_or(&self.open).to_vec();
+            let (was, since) = match self.reveals.get(&lv) {
+                Some(r) if r.path == path && r.since.elapsed() < Duration::from_millis(40) => (r.before.clone(), r.since),
+                _ => (was.clone(), Instant::now()),
+            };
+            if Rc::ptr_eq(&was, now) {
+                continue;
+            }
+            match block_change(&was, now, &m) {
+                Some((at, came, gone_h, fresh)) => {
+                    self.reveals.insert(lv, Reveal { path, before: was, at, came, gone_h, fresh, since });
+                }
+                None => {
+                    self.reveals.remove(&lv);
+                }
+            }
+        }
+    }
+
+    /// The reveal of level `lv` that is under way, and how far it is (eased, below 1).
+    fn reveal_of(&self, lv: usize, items: &[Item]) -> Option<(&Reveal, f32)> {
+        let r = self.reveals.get(&lv)?;
+        if self.open.get(..lv) != Some(r.path.as_slice()) || r.at + r.came > items.len() {
+            return None;
+        }
+        let t = crate::motion::progress(r.since, crate::motion::FAST, crate::motion::ease_enter);
+        (t < 1.0).then_some((r, t))
+    }
+
+    /// How much of level `lv`'s height is not shown yet (below 0: rows went, and their place is still closing).
+    fn hidden_h(&self, lv: usize, items: &[Item], m: &Metrics) -> f32 {
+        self.reveal_of(lv, items).map_or(0., |(r, t)| {
+            let came_h: f32 = items[r.at..r.at + r.came].iter().map(|i| i.height(m)).sum();
+            (came_h - r.gone_h) * (1.0 - t)
+        })
+    }
+
+    /// Whether some level is still making room (frames are asked for meanwhile, and only then).
+    fn reveal_busy(&self) -> bool {
+        crate::motion::enabled() && self.reveals.values().any(|r| r.since.elapsed() < crate::motion::FAST)
+    }
+
+    /// Where level `lv`'s popup window stands now, and the height its content is laid out for.
+    fn level_place(&self, lv: usize) -> Option<(Bounds<Pixels>, f32)> {
+        let pp = self.popup.as_ref()?;
+        self.layout_ex(pp.area, pp.anchor).get(lv).copied()
+    }
+
+    /// Takes the rows of the last menu of this kind out again: nothing came for them.
+    fn drop_holders(&mut self) {
+        if !self.root.iter().any(is_holder) {
+            return;
+        }
+        let root: Vec<Item> = self.root.iter().filter(|i| !is_holder(i)).cloned().collect();
+        self.root = Rc::new(without_stray_separators(root));
+        self.open.clear();
+        self.hl = None;
+        self.glides.borrow_mut().clear();
+    }
+
+    /// A row that was clicked before its command came (`early`): the command runs now that it is here.
+    fn run_early(&mut self, cx: &mut Context<Self>) {
+        let Some(label) = self.early.take() else { return };
+        let Some(all) = self.more_all.clone() else { return };
+        let run = all.iter().find_map(|i| match i {
+            Item::Action { label: l, enabled: true, run, .. } if *l == label => Some(run.clone()),
+            Item::Sub { label: l, click: Some(run), .. } if *l == label => Some(run.clone()),
+            _ => None,
+        });
+        let me = cx.entity_id();
+        let Some(h) = host(cx).filter(|h| h.view.entity_id() == me) else { return };
+        if let Some(run) = run {
+            cx.defer(move |cx| {
+                let _ = h.main.update(cx, |_, window, cx| run_in_main(run, window, cx));
+            });
+        }
     }
 
     /// Replaces the lazy submenu `key` in the top level by its (loaded) items.
     pub fn inline_pending(&mut self, key: &'static str, cx: &mut Context<Self>) {
         let Some(Pending::Ready(items)) = self.pending.get(key) else { return };
         let items = items.clone();
+        let before = self.levels();
         let mut root: Vec<Item> = Vec::with_capacity(self.root.len() + items.len());
         for it in self.root.iter() {
             match it {
@@ -727,6 +970,7 @@ impl MenuView {
         self.root_gen += 1;
         self.open.clear();
         self.glides.borrow_mut().clear();
+        self.note_change(before);
         cx.notify();
     }
 
@@ -743,6 +987,39 @@ impl MenuView {
     }
 
     pub fn set_pending(&mut self, key: &'static str, p: Pending, cx: &mut Context<Self>) {
+        // (Stephen's patch: what the levels showed before, for the room the new rows are given: `note_change`)
+        let before = self.levels();
+        let more = key == "more";
+        let came = matches!(&p, Pending::Ready(v) if !v.is_empty());
+        let none = matches!(&p, Pending::Ready(v) if v.is_empty());
+        self.set_pending_now(key, p, cx);
+        if more && !came {
+            // nothing came for the rows of the last menu of this kind: they go (and are not shown the next time, when there is
+            // nothing for this kind of item any more)
+            self.drop_holders();
+            self.early = None;
+            if none && let Some(kind) = self.pin_kind.clone() {
+                PIN_CACHE.with(|c| c.borrow_mut().remove(&kind));
+                SUB_CACHE.with(|c| c.borrow_mut().remove(&kind));
+            }
+        }
+        self.note_change(before);
+        if more {
+            self.run_early(cx);
+        }
+    }
+
+    fn set_pending_now(&mut self, key: &'static str, p: Pending, cx: &mut Context<Self>) {
+        // (Stephen's patch: extensions the user pinned stand in the menu itself, the rest under "More extensions")
+        if key == "more"
+            && let Pending::Ready(items) = &p
+            && !items.is_empty()
+            && self.root.iter().any(|it| matches!(it, Item::Sub { items: Sub::Pending { key: "more", .. }, .. }))
+        {
+            self.more_all = Some(items.clone());
+            self.apply_pins(cx);
+            return;
+        }
         let empty = matches!(&p, Pending::Ready(v) if v.is_empty());
         // a held-back row whose items came: it joins the menu at the end
         if !empty && matches!(p, Pending::Ready(_)) && let Some(item) = self.held.remove(key) {
@@ -771,15 +1048,185 @@ impl MenuView {
         cx.notify();
     }
 
+    /// How far level `lv` is into its entrance (0..=1, eased; 1: it stands). Fluent's flyout: 167 ms, fast out and slow in.
+    fn entrance(&self, lv: usize) -> f32 {
+        let since = if lv == 0 {
+            self.born
+        } else {
+            let path = self.open.get(..lv).unwrap_or(&self.open).to_vec();
+            let mut subs = self.sub_since.borrow_mut();
+            // (a submenu that closed is forgotten: opened again, it comes in again)
+            subs.retain(|k, _| self.open.starts_with(k));
+            *subs.entry(path).or_insert_with(Instant::now)
+        };
+        crate::motion::progress(since, crate::motion::FAST, crate::motion::ease_enter)
+    }
+
+    /// The kind of this menu and the placeholder rows it was opened with (see `pinned_placeholders`).
+    pub fn set_pin_kind(&mut self, kind: String, placeholders: Vec<SharedString>) {
+        self.pin_kind = Some(kind);
+        self.placeholders = placeholders;
+    }
+
+    fn labeled_quick(&self) -> bool {
+        // (the empty space's row of two, Paste and Properties, looks like the item menu's row too: big buttons with their names)
+        self.explorer_context && self.quick.len() >= 2
+    }
+
+    fn quick_h(&self) -> f32 {
+        if self.labeled_quick() { QUICK_H_LABELED } else { QUICK_H }
+    }
+
+    /// The row's label when it is one of the shell's extensions (it can be pinned to the menu, or is).
+    fn ext_label(&self, item: &Item) -> Option<SharedString> {
+        let label = match item {
+            Item::Action { label, .. } | Item::Sub { label, .. } => label,
+            Item::Separator => return None,
+        };
+        let all = self.more_all.as_ref()?;
+        all.iter().any(|i| matches!(i, Item::Action { label: l, .. } | Item::Sub { label: l, .. } if l == label)).then(|| label.clone())
+    }
+
+    /// Splits the extensions: the pinned ones go into the top level right above "More extensions" (after a line), the rest stay under
+    /// it. Called when they come and after every pin or unpin.
+    fn apply_pins(&mut self, cx: &mut Context<Self>) {
+        let Some(all) = self.more_all.clone() else { return };
+        // (the names seen go into the settings' list of extensions, once each)
+        let seen: Vec<String> = all
+            .iter()
+            .filter_map(|i| match i {
+                Item::Action { label, .. } | Item::Sub { label, .. } => Some(label.to_string()),
+                Item::Separator => None,
+            })
+            .collect();
+        // (and their pictures into the config folder, for the same list: `ext_icon_path`)
+        for i in all.iter() {
+            if let Item::Action { label, icon: MenuIcon::Image(img), .. } | Item::Sub { label, icon: MenuIcon::Image(img), .. } = i {
+                save_ext_icon(label, img);
+            }
+        }
+        let known = cx.global::<crate::settings::Settings>().menu.known_ext.clone();
+        let new: Vec<String> = seen.into_iter().filter(|n| !n.trim().is_empty() && !known.contains(n)).collect();
+        if !new.is_empty() {
+            crate::settings::update(cx, move |s| {
+                for n in new {
+                    if !s.menu.known_ext.contains(&n) {
+                        s.menu.known_ext.push(n);
+                    }
+                }
+            });
+        }
+        let submenu = cx.global::<crate::settings::Settings>().menu.ext_submenu || !self.explorer_context;
+        let pins = cx.global::<crate::settings::Settings>().menu.pinned_ext.clone();
+        let pinned_apps = cx.global::<crate::settings::Settings>().menu.pinned_apps.clone();
+        let label = |i: &Item| match i {
+            Item::Action { label, .. } | Item::Sub { label, .. } => Some(label.to_string()),
+            Item::Separator => None,
+        };
+        // a row is pinned by its own name (the pin on the row) or by its app (Windows' settings' switches)
+        let is_pinned = |i: &Item| {
+            label(i).is_some_and(|l| pins.iter().any(|p| *p == l) || ext_family(&l).is_some_and(|f| pinned_apps.contains(&f)))
+        };
+        // (in the Windows look the submenu has the apps' commands alone, as Windows 11's "App extensions": the classic menu's own
+        // items are under "Show more options")
+        let in_submenu = |i: &Item| !self.explorer_context || matches!(i, Item::Separator) || label(i).is_some_and(|l| ext_family(&l).is_some());
+        let pinned: Vec<Item> = all.iter().filter(|i| is_pinned(i)).cloned().collect();
+        let rest: Vec<Item> = without_stray_separators(all.iter().filter(|i| !is_pinned(i) && in_submenu(i)).cloned().collect());
+        // remember this menu's pinned rows for the next one of its kind
+        if let Some(kind) = self.pin_kind.clone() {
+            let rows: Vec<HeldRow> = pinned
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Action { label, icon, .. } | Item::Sub { label, icon, .. } => Some((label.clone(), icon.clone(), matches!(i, Item::Sub { .. }))),
+                    Item::Separator => None,
+                })
+                .collect();
+            PIN_CACHE.with(|c| c.borrow_mut().insert(kind.clone(), rows));
+            let sub_rows: Vec<HeldRow> = rest
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Action { label, icon, .. } | Item::Sub { label, icon, .. } => Some((label.clone(), icon.clone(), matches!(i, Item::Sub { .. }))),
+                    Item::Separator => None,
+                })
+                .collect();
+            SUB_CACHE.with(|c| c.borrow_mut().insert(kind, sub_rows));
+        }
+        let first = self.root_base.is_none();
+        if first && !self.placeholders.is_empty() {
+            // (the placeholder rows, and the line before them, are not part of the menu's own rows)
+            let mut own: Vec<Item> = Vec::new();
+            for it in self.root.iter() {
+                if !is_holder(it) {
+                    own.push(it.clone());
+                }
+            }
+            self.root_base = Some(Rc::new(without_stray_separators(own)));
+        }
+        let base = self.root_base.get_or_insert_with(|| self.root.clone()).clone();
+        // (nothing pinned and nothing pinned before: the top level stays as it is, and its window is not built again; rebuilding it
+        // as the extensions came made the open menu flicker and jump)
+        if pinned.is_empty() && submenu && self.placeholders.is_empty() && (first || Rc::ptr_eq(&self.root, &base)) {
+            self.pending.insert("more", Pending::Ready(Rc::new(rest)));
+            cx.notify();
+            return;
+        }
+        let mut root: Vec<Item> = Vec::with_capacity(base.len() + pinned.len() + 1);
+        for it in base.iter() {
+            if matches!(it, Item::Sub { items: Sub::Pending { key: "more", .. }, .. }) && !pinned.is_empty() {
+                if !matches!(root.last(), Some(Item::Separator) | None) {
+                    root.push(Item::Separator);
+                }
+                root.extend(pinned.iter().cloned());
+            }
+            // ("App extensions" switched off: the extensions that are not pinned are not in the menu at all)
+            if !submenu && matches!(it, Item::Sub { items: Sub::Pending { key: "more", .. }, .. }) {
+                continue;
+            }
+            root.push(it.clone());
+        }
+        let root = without_stray_separators(root);
+        self.pending.insert("more", Pending::Ready(Rc::new(rest)));
+        // the same rows as the menu has now (the placeholders were right): drawn again in its window, not a new window
+        let same_shape = root.len() == self.root.len()
+            && root.iter().zip(self.root.iter()).all(|(a, b)| match (a, b) {
+                (Item::Separator, Item::Separator) => true,
+                (Item::Action { label: x, .. } | Item::Sub { label: x, .. }, Item::Action { label: y, .. } | Item::Sub { label: y, .. }) => x == y,
+                _ => false,
+            });
+        self.root = Rc::new(root);
+        if !same_shape {
+            self.root_gen += 1;
+            self.open.clear();
+            self.hl = None;
+            self.glides.borrow_mut().clear();
+        }
+        cx.notify();
+    }
+
+    fn toggle_pin(&mut self, label: SharedString, cx: &mut Context<Self>) {
+        let l = label.to_string();
+        crate::settings::update(cx, move |s| {
+            if let Some(i) = s.menu.pinned_ext.iter().position(|p| *p == l) {
+                s.menu.pinned_ext.remove(i);
+            } else {
+                s.menu.pinned_ext.push(l);
+            }
+        });
+        self.apply_pins(cx);
+    }
+
     fn sub_items(&self, item: &Item) -> Option<Rc<Vec<Item>>> {
         match item {
             Item::Sub { items: Sub::Items(v), .. } => Some(v.clone()),
             Item::Sub { items: Sub::Pending { key, fallback }, .. } => Some(match (self.pending.get(key), fallback) {
                 (Some(Pending::Ready(v)), _) if !v.is_empty() => v.clone(),
-                (Some(Pending::Ready(_) | Pending::Failed), Some(f)) | (None, Some(f)) => f.clone(),
-                (Some(Pending::Ready(_)), None) => Rc::new(vec![placeholder(crate::t!("Başka seçenek yok"))]),
+                (None, Some(f)) => f.clone(),
+                // (Stephen's patch: the rows of the last menu of this kind stand in only until this menu's own answer is here;
+                // when nothing came they are not left there, looking like commands)
+                (Some(Pending::Ready(_) | Pending::Failed), Some(f)) if !f.iter().any(is_holder) => f.clone(),
+                (Some(Pending::Ready(_)), _) => Rc::new(vec![placeholder(crate::t!("Başka seçenek yok"))]),
                 (None, None) => Rc::new(vec![placeholder(crate::t!("Yükleniyor…"))]),
-                (Some(Pending::Failed), None) => Rc::new(vec![placeholder(crate::t!("Seçenekler yüklenemedi"))]),
+                (Some(Pending::Failed), _) => Rc::new(vec![placeholder(crate::t!("Seçenekler yüklenemedi"))]),
             }),
             _ => None,
         }
@@ -806,6 +1253,14 @@ impl MenuView {
     fn activate_as(&mut self, level: usize, ix: usize, open_sub: bool, window: &mut Window, cx: &mut Context<Self>) {
         let levels = self.levels();
         let Some(item) = levels.get(level).and_then(|l| l.get(ix)).cloned() else { return };
+        // (Stephen's patch) a row of the last menu of this kind, whose own command has not come yet: it runs when it comes, a
+        // moment later (`run_early`); the menu stays until then
+        if is_holder(&item)
+            && let Item::Action { label, .. } = &item
+        {
+            self.early = Some(label.clone());
+            return;
+        }
         match item {
             Item::Action { enabled: true, run, .. } => run_in_main(run, window, cx),
             Item::Sub { click: Some(run), .. } if !open_sub => run_in_main(run, window, cx),
@@ -908,8 +1363,8 @@ impl MenuView {
     }
 
     fn render_quick(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let explorer_toolbar = self.explorer_context && self.quick.len() >= 4;
-        let mut row = h_flex().h(px(QUICK_H - 1.)).px_1().items_center();
+        let explorer_toolbar = self.labeled_quick();
+        let mut row = h_flex().h(px(self.quick_h() - 1.)).px_1().items_center();
         if explorer_toolbar {
             row = row.w_full();
         } else {
@@ -923,9 +1378,9 @@ impl MenuView {
             row = row.child(
                 div()
                     .id(("mq", i))
-                    .when(explorer_toolbar, |d| d.flex_1())
+                    .when(explorer_toolbar, |d| d.flex_1().flex_col().gap_1())
                     .when(!explorer_toolbar, |d| d.w(px(36.)))
-                    .h(px(32.))
+                    .h(px(if explorer_toolbar { 52. } else { 32. }))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -939,10 +1394,21 @@ impl MenuView {
                     })
                     .child(if self.original_icons {
                         Icon::new(q.icon).size(px(16.)).into_any_element()
+                    } else if let Some(el) = self
+                        .windows_icons
+                        .then(|| crate::twotone::element(icon, px(16.), if q.enabled { p.text } else { p.text_tertiary }, p.dark, q.enabled))
+                        .flatten()
+                    {
+                        el
                     } else if self.windows_icons {
                         lucide_menu_icon(icon, true, false, tint)
                     } else {
                         Icon::new(q.icon).size(px(16.)).into_any_element()
+                    })
+                    // (the name under the picture, as Windows 11's menu has it: the tip without its shortcut)
+                    .when(explorer_toolbar, |d| {
+                        let name = q.tip.split("  (").next().unwrap_or("").trim().to_string();
+                        d.child(div().text_xs().whitespace_nowrap().child(name))
                     }),
             );
             if explorer_toolbar && i + 1 < self.quick.len() {
@@ -991,6 +1457,41 @@ impl MenuView {
     }
 
     /// `column`: the level reserves the leading tick column (liquid look, some row ticked).
+    /// A shell extension's row gets a pin at its end (Stephen's patch): shown while the row is highlighted, or always when it is
+    /// pinned; a click pins it into the menu itself or takes it back under "More extensions".
+    fn with_pin(&self, content: AnyElement, item: &Item, level: usize, ix: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        // (not in the Windows look: there the apps are pinned in Settings > Context menu, as in Windows 11)
+        if self.explorer_context {
+            return content;
+        }
+        let Some(label) = self.ext_label(item) else { return content };
+        let pinned = cx.global::<crate::settings::Settings>().menu.pinned_ext.iter().any(|x| x.as_str() == label.as_ref());
+        let highlighted = self.hl == Some((level, ix)) || self.open.get(level) == Some(&ix);
+        let hover = p.hover;
+        h_flex()
+            .size_full()
+            .child(div().flex_1().min_w_0().h_full().child(content))
+            .child(
+                div()
+                    .id(("mpin", level * 1000 + ix))
+                    .w(px(28.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .hover(move |s| s.bg(hover))
+                    .text_color(if pinned { p.accent } else { p.text_secondary })
+                    .when(pinned || highlighted, |d| d.child(Icon::new(if pinned { L::PinOff } else { L::Pin }).size(px(14.))))
+                    .on_click(cx.listener(move |m, _, _, cx| {
+                        cx.stop_propagation();
+                        m.toggle_pin(label.clone(), cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn render_row(&self, level: usize, ix: usize, item: &Item, column: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let highlighted = self.hl == Some((level, ix)) || self.open.get(level) == Some(&ix);
         let m = liquid::metrics(self.liquid);
@@ -1044,7 +1545,7 @@ impl MenuView {
                         }
                     }))
                     .when(enabled, |d| d.on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx))))
-                    .child(content)
+                    .child(self.with_pin(content, item, level, ix, p, cx))
                     .into_any_element()
             }
             Item::Sub { label, icon, .. } => div()
@@ -1058,26 +1559,35 @@ impl MenuView {
                     }
                 }))
                 .on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx)))
-                .child(row_content(
-                    label.clone(),
-                    icon.clone(),
-                    None,
-                    true,
-                    true,
-                    liquid::tick_slot(column, false),
+                .child(self.with_pin(
+                    row_content(
+                        label.clone(),
+                        icon.clone(),
+                        None,
+                        true,
+                        true,
+                        liquid::tick_slot(column, false),
+                        p,
+                        self.windows_icons,
+                        self.original_icons,
+                    ),
+                    item,
+                    level,
+                    ix,
                     p,
-                    self.windows_icons,
-                    self.original_icons,
+                    cx,
                 ))
                 .into_any_element(),
         }
     }
 }
 
-fn explorer_icon_color(icon: L, dark: bool) -> Option<Hsla> {
+/// The colour File Explorer gives a command's picture in its menus and its command bar (blue for the clipboard, rename, share and sort,
+/// yellow for folders, grey for the rest). Also the command bar's, in the Windows look (Stephen's patch).
+pub(crate) fn explorer_icon_color(icon: L, dark: bool) -> Option<Hsla> {
     let color = match icon {
-        L::Scissors | L::Copy | L::ClipboardCopy | L::ClipboardPaste | L::Share2 | L::Link | L::CirclePlus | L::SquareArrowOutUpRight
-        | L::TextCursorInput | L::PencilLine => {
+        L::Scissors | L::Copy | L::ClipboardCopy | L::ClipboardPaste | L::Share2 | L::Link | L::SquareArrowOutUpRight
+        | L::TextCursorInput | L::PencilLine | L::ArrowUpDown | L::ListTree | L::Undo2 | L::Redo2 => {
             if dark { 0x60CDFF } else { 0x0067C0 }
         }
         L::Folder | L::FolderOpen | L::FolderDown | L::FolderInput | L::FolderOutput | L::FolderTree => {
@@ -1089,6 +1599,109 @@ fn explorer_icon_color(icon: L, dark: bool) -> Option<Hsla> {
         _ => return None,
     };
     Some(rgb(color).into())
+}
+
+/// A row as the last menu of its kind had it: its name, its picture, and whether it opens a submenu.
+type HeldRow = (SharedString, MenuIcon, bool);
+
+thread_local! {
+    /// The pinned extensions' rows the last menu of each kind had (Stephen's patch): the next menu of that kind shows them at once,
+    /// as they will be, so that the menu does not grow and jump when the extensions come.
+    static PIN_CACHE: RefCell<std::collections::HashMap<String, Vec<HeldRow>>> = RefCell::new(Default::default());
+}
+
+thread_local! {
+    /// The rows "App extensions" had in the last menu of each kind (Stephen's patch): shown at once in the next one, until its own
+    /// come (a moment later), instead of "Loading…".
+    static SUB_CACHE: RefCell<std::collections::HashMap<String, Vec<HeldRow>>> = RefCell::new(Default::default());
+}
+
+/// The lazy submenu of a held row that opens one: never filled, the row is replaced by the real one.
+const HOLDER_KEY: &str = "holder";
+
+thread_local! {
+    /// What a held row "does": nothing, and the mark such a row is known by (`is_holder`).
+    static HOLDER_RUN: Run = Rc::new(|_: &mut Window, _: &mut App| {});
+}
+
+/// A row of the last menu of this kind, standing in until this menu's own come (Stephen's patch). It looks as the real row will
+/// (not greyed: the rows lit up a moment after the menu opened); a click on it is kept and runs the real command when it is here.
+fn holder((label, icon, sub): &HeldRow) -> Item {
+    if *sub {
+        Item::Sub { label: label.clone(), icon: icon.clone(), items: Sub::Pending { key: HOLDER_KEY, fallback: None }, click: None }
+    } else {
+        Item::Action { label: label.clone(), icon: icon.clone(), hint: None, enabled: true, checked: false, run: HOLDER_RUN.with(|r| r.clone()) }
+    }
+}
+
+fn is_holder(item: &Item) -> bool {
+    match item {
+        Item::Action { run, .. } => HOLDER_RUN.with(|r| Rc::ptr_eq(r, run)),
+        Item::Sub { items: Sub::Pending { key, .. }, .. } => *key == HOLDER_KEY,
+        _ => false,
+    }
+}
+
+/// The rows to show under "App extensions" until its own come, for a menu of `kind` (`None` the first time).
+pub(crate) fn submenu_placeholders(kind: &str) -> Option<Rc<Vec<Item>>> {
+    SUB_CACHE.with(|c| {
+        c.borrow().get(kind).filter(|rows| !rows.is_empty()).map(|rows| Rc::new(rows.iter().map(holder).collect()))
+    })
+}
+
+/// The rows to stand where the pinned extensions will be, for a menu of `kind` (empty the first time).
+pub(crate) fn pinned_placeholders(kind: &str) -> Vec<Item> {
+    PIN_CACHE.with(|c| {
+        c.borrow().get(kind).map(|rows| rows.iter().map(holder).collect()).unwrap_or_default()
+    })
+}
+
+thread_local! {
+    /// The packaged apps' rows by their names: the app (package family) each belongs to (Stephen's patch).
+    static EXT_FAMILY: RefCell<std::collections::HashMap<String, String>> = RefCell::new(Default::default());
+}
+
+pub(crate) fn note_ext_family(title: &str, family: &str) {
+    if !family.is_empty() {
+        EXT_FAMILY.with(|m| m.borrow_mut().insert(title.to_string(), family.to_string()));
+    }
+}
+
+fn ext_family(title: &str) -> Option<String> {
+    EXT_FAMILY.with(|m| m.borrow().get(title).cloned())
+}
+
+/// Where an extension's picture is kept for the settings' list (Stephen's patch): one PNG for each name, in the config folder.
+pub(crate) fn ext_icon_path(name: &str) -> Option<std::path::PathBuf> {
+    // (FNV-1a of the name: a file name that any extension name makes)
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    crate::settings::app_dir().map(|d| d.join("ext-icons").join(format!("{h:016x}.png")))
+}
+
+fn save_ext_icon(name: &str, img: &Arc<RenderImage>) {
+    let Some(path) = ext_icon_path(name) else { return };
+    if path.exists() {
+        return;
+    }
+    let size = img.size(0);
+    let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+    let Some(bytes) = img.as_bytes(0) else { return };
+    // (the picture is BGRA: PNG wants RGBA)
+    let mut rgba = bytes.to_vec();
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let Some(buf) = image::RgbaImage::from_raw(w, h, rgba) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = buf.save(&path) {
+        log::warn!("extension icon not saved: {e}");
+    }
 }
 
 fn placeholder(text: &str) -> Item {
@@ -1109,8 +1722,17 @@ fn row_content(
     let icon_el: AnyElement = match icon {
         MenuIcon::None => div().into_any_element(),
         MenuIcon::Lucide(l) => {
-            let tint = (!original_icons && explorer_context).then(|| explorer_icon_color(l, p.dark)).flatten();
-            lucide_menu_icon(l, explorer_context, original_icons, tint)
+            // (Stephen's patch: Explorer's two-tone pictures where there is one)
+            let two = (!original_icons && explorer_context && !crate::settings::own_glyphs())
+                .then(|| crate::twotone::element(l, px(16.), if enabled { p.text } else { p.text_tertiary }, p.dark, enabled))
+                .flatten();
+            match two {
+                Some(el) => el,
+                None => {
+                    let tint = (!original_icons && explorer_context).then(|| explorer_icon_color(l, p.dark)).flatten();
+                    lucide_menu_icon(l, explorer_context, original_icons, tint)
+                }
+            }
         }
         MenuIcon::Tinted(l, c) => lucide_menu_icon(l, explorer_context, original_icons, Some(c)),
         MenuIcon::Image(img) => div()
@@ -1159,42 +1781,53 @@ impl MenuView {
     /// mean positions are computed, not measured, so cascading submenus flip left / move up
     /// before the first frame.
     fn layout(&self, area: Bounds<Pixels>, anchor: Point<Pixels>) -> Vec<Bounds<Pixels>> {
+        self.layout_ex(area, anchor).into_iter().map(|(b, _)| b).collect()
+    }
+
+    /// [`Self::layout`], and with each level the height it will have when its rows have all been revealed (Stephen's patch: its
+    /// content is laid out for that height, and its place on the screen is chosen for it, so that it does not move on the way).
+    fn layout_ex(&self, area: Bounds<Pixels>, anchor: Point<Pixels>) -> Vec<(Bounds<Pixels>, f32)> {
         let levels = self.levels();
         let m = liquid::metrics(self.liquid);
         let (ax, ay) = (f32::from(area.origin.x), f32::from(area.origin.y));
         let (right, bottom) = (ax + f32::from(area.size.width), ay + f32::from(area.size.height));
         let max_h = (bottom - ay - 2. * EDGE).max(m.row_h);
-        let mut out: Vec<Bounds<Pixels>> = Vec::new();
+        let mut out: Vec<(Bounds<Pixels>, f32)> = Vec::new();
         for (lv, items) in levels.iter().enumerate() {
             let quick = lv == 0 && !self.quick.is_empty();
-            let h = level_height(items, quick, &m).min(max_h);
+            let full = level_height(items, false, &m) + if quick { self.quick_h() } else { 0. };
+            // (rows that have just come are still being revealed: the level is that much lower for now)
+            let h_full = full.min(max_h);
+            let h = (full - self.hidden_h(lv, items, &m)).min(max_h).max(1.);
             let (x, y) = match out.last() {
                 None => {
                     let (px_, py_) = (f32::from(anchor.x), f32::from(anchor.y));
                     let mut x = if px_ + W > right - EDGE { px_ - W } else { px_ };
                     x = x.clamp(ax + EDGE, (right - EDGE - W).max(ax + EDGE));
-                    let mut y = if py_ + h > bottom - EDGE { py_ - h } else { py_ };
-                    if y < ay + EDGE {
-                        y = (bottom - EDGE - h).max(ay + EDGE);
+                    // (above the pointer it grows upwards: its bottom stays where the pointer is)
+                    let above = py_ + h_full > bottom - EDGE;
+                    let mut y = if above { py_ - h } else { py_ };
+                    if (if above { py_ - h_full } else { py_ }) < ay + EDGE {
+                        y = (bottom - EDGE - h_full).max(ay + EDGE);
                     }
                     (x, y)
                 }
-                Some(prev) => {
+                Some((prev, _)) => {
                     let (px0, py0) = (f32::from(prev.origin.x), f32::from(prev.origin.y));
                     let parent = &levels[lv - 1];
                     let ix = self.open[lv - 1];
                     let parent_quick = lv == 1 && !self.quick.is_empty();
                     // (a parent that scrolls: where the row is now; the offset is 0 or below)
                     let scrolled = f32::from(self.scroll_of(lv - 1).offset().y);
-                    let row_y = py0 + m.pad_y + if parent_quick { QUICK_H } else { 0. } + parent[..ix].iter().map(|i| i.height(&m)).sum::<f32>() + scrolled;
+                    let row_y = py0 + m.pad_y + if parent_quick { self.quick_h() } else { 0. } + parent[..ix].iter().map(|i| i.height(&m)).sum::<f32>() + scrolled;
                     let mut x = px0 + W - 2.;
                     if x + W > right - EDGE {
                         x = px0 - W + 2.;
                     }
                     x = x.max(ax + EDGE);
                     let mut y = row_y - m.pad_y;
-                    if y + h > bottom - EDGE {
-                        y = (bottom - EDGE - h).max(ay + EDGE);
+                    if y + h_full > bottom - EDGE {
+                        y = (bottom - EDGE - h_full).max(ay + EDGE);
                     }
                     // (its row scrolled up past the screen's top: the submenu stays on the screen; above it, its window was given
                     // a place on no display and came up as large as the screen, issue 205)
@@ -1202,7 +1835,7 @@ impl MenuView {
                     (x, y)
                 }
             };
-            out.push(Bounds::new(point(px(x), px(y)), size(px(W), px(h))));
+            out.push((Bounds::new(point(px(x), px(y)), size(px(W), px(h))), h_full));
         }
         out
     }
@@ -1220,9 +1853,9 @@ impl MenuView {
     fn render_level(&self, lv: usize, items: &Rc<Vec<Item>>, p: &Palette, max_h: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
         let m = liquid::metrics(self.liquid);
         let quick = lv == 0 && !self.quick.is_empty();
-        let full = level_height(items, quick, &m);
+        let full = level_height(items, false, &m) + if quick { self.quick_h() } else { 0. };
         let scroll = max_h.is_some_and(|mh| full > mh + 0.5);
-        let list_max = max_h.unwrap_or(full) - 2. * m.pad_y - if quick { QUICK_H } else { 0. };
+        let list_max = max_h.unwrap_or(full) - 2. * m.pad_y - if quick { self.quick_h() } else { 0. };
         let handle = self.scroll_of(lv);
         let mut list =
             v_flex().id(("menu-list", lv)).relative().when(scroll, |d| d.max_h(px(list_max)).overflow_y_scroll().track_scroll(&handle));
@@ -1234,9 +1867,26 @@ impl MenuView {
                 list = list.child(liquid::highlight_capsule(top, &m, p.dark));
             }
         }
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(items.len());
         for (ix, item) in items.iter().enumerate() {
-            list = list.child(self.render_row(lv, ix, item, column, p, cx));
+            rows.push(self.render_row(lv, ix, item, column, p, cx));
         }
+        // (Stephen's patch) rows that have just come: their place opens from the height of what was there to their own, in step with
+        // the level's window, and the rows that are new fade in. Rows that went: their place closes.
+        if let Some((rv, t)) = self.reveal_of(lv, items) {
+            let came_h: f32 = items[rv.at..rv.at + rv.came].iter().map(|i| i.height(&m)).sum();
+            let box_h = (rv.gone_h + (came_h - rv.gone_h) * t).max(0.);
+            let tail = rows.split_off(rv.at + rv.came);
+            let block: Vec<AnyElement> = rows
+                .split_off(rv.at)
+                .into_iter()
+                .zip(rv.fresh.iter())
+                .map(|(row, fresh)| if *fresh { v_flex().w_full().flex_shrink_0().opacity(t).child(row).into_any_element() } else { row })
+                .collect();
+            rows.push(div().w_full().h(px(box_h)).flex_shrink_0().overflow_hidden().child(v_flex().w_full().children(block)).into_any_element());
+            rows.extend(tail);
+        }
+        list = list.children(rows);
         // a level taller than the screen scrolls, and shows that it does (issue 175: "the context menu often gets cut off")
         let body: AnyElement = if scroll {
             div()
@@ -1264,11 +1914,11 @@ impl Render for MenuView {
         let vp = window.viewport_size();
         let area = Bounds::new(point(px(0.), px(0.)), vp);
         let levels = self.levels();
-        let rects = self.layout(area, self.pos);
+        let rects = self.layout_ex(area, self.pos);
         let mut panels: Vec<AnyElement> = Vec::new();
-        for (lv, (items, r)) in levels.iter().zip(&rects).enumerate() {
+        for (lv, (items, (r, full))) in levels.iter().zip(&rects).enumerate() {
             let (x, y) = (f32::from(r.origin.x), f32::from(r.origin.y));
-            let content = self.render_level(lv, items, &p, Some(f32::from(r.size.height)), cx);
+            let content = self.render_level(lv, items, &p, Some(*full), cx);
             panels.push(
                 div()
                     .id(("menu", lv))
@@ -1287,15 +1937,15 @@ impl Render for MenuView {
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(content)
                     // Fluent flyout entrance: a short fade with a few pixels of drop
-                    .with_animation(("menu-in", lv), Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()), move |el, t| {
-                        el.opacity(t).top(px(y - 6. * (1. - t)))
+                    .with_animation(("menu-in", lv), crate::motion::enter(crate::motion::FAST), move |el, t| {
+                        el.opacity(t).top(px(y - crate::motion::DROP * (1. - t)))
                     })
                     .into_any_element(),
             );
         }
 
         // a highlight capsule still on its way: draw again next frame (and only then)
-        if self.any_glide_busy() {
+        if self.any_glide_busy() || self.reveal_busy() {
             window.request_animation_frame();
         }
         div()
@@ -1321,7 +1971,41 @@ impl Render for MenuView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Capsule, Item, MenuIcon, capsule_target, level_height, without_stray_separators};
+    use super::{Capsule, Item, MenuIcon, block_change, capsule_target, holder, is_holder, level_height, without_stray_separators};
+
+    /// Rows that come into an open menu are one block: where it is, how high what it replaces was, and which rows are new.
+    #[test]
+    fn rows_that_come_are_one_block_and_only_the_new_ones_fade() {
+        let m = crate::liquid::metrics(false);
+        let a = |s: &str| Item::action(s.to_string(), MenuIcon::None, |_, _| {});
+        let was = vec![a("Open"), a("Copy"), Item::Separator, a("App extensions"), a("Show more options")];
+        // two pinned rows and their line come before "App extensions"
+        let now = vec![a("Open"), a("Copy"), Item::Separator, a("Edit with X"), a("Scan"), Item::Separator, a("App extensions"), a("Show more options")];
+        let (at, came, gone_h, fresh) = block_change(&was, &now, &m).unwrap();
+        assert_eq!((at, came, gone_h), (3, 3, 0.));
+        assert_eq!(fresh, vec![true, true, true]);
+        // the same rows, with their commands: nothing to reveal
+        assert!(block_change(&now, &now.clone(), &m).is_none());
+        // a row went: its place closes
+        let (at, came, gone_h, _) = block_change(&now, &was, &m).unwrap();
+        assert_eq!((at, came), (3, 0));
+        assert_eq!(gone_h, 2. * m.row_h + m.sep_h);
+        // one row replaced by three, one of which was there
+        let (at, came, gone_h, fresh) = block_change(&[a("Open"), a("Loading"), a("End")], &[a("Open"), a("New"), a("Loading"), a("More"), a("End")], &m).unwrap();
+        assert_eq!((at, came, gone_h), (1, 3, m.row_h));
+        assert_eq!(fresh, vec![true, false, true]);
+    }
+
+    /// A row of the last menu of this kind is known as one, looks enabled, and a real row is not taken for it.
+    #[test]
+    fn a_held_row_is_known_and_looks_like_the_real_one() {
+        let row = holder(&("Scan".into(), MenuIcon::None, false));
+        assert!(is_holder(&row));
+        assert!(matches!(row, Item::Action { enabled: true, .. }));
+        assert!(is_holder(&holder(&("Send".into(), MenuIcon::None, true))));
+        assert!(!is_holder(&Item::action("Scan", MenuIcon::None, |_, _| {})));
+        assert!(!is_holder(&Item::sub("Send", MenuIcon::None, Vec::new())));
+    }
 
     /// Issue 368: when an empty "Show more options" row goes, the separators around it do not pile up.
     #[test]

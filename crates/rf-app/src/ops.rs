@@ -659,6 +659,14 @@ impl FolderView {
         let view = cx.entity().downgrade();
         let unwatched = paths.first().is_some_and(|p| rf_win::fastcopy::on_wsl(p));
         let run = move |cx: &mut App, paths: Vec<PathBuf>| {
+            // (Stephen's patch: the grid's tiles of what goes break apart where they stand, and the rest slides into the room. Later in
+            // this frame, not here: without a question this runs inside the view's own update, and updating it again panicked)
+            {
+                let (view, paths) = (view.clone(), paths.clone());
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |v, cx| v.begin_dissolve(&paths, cx));
+                });
+            }
             if unwatched {
                 let view = view.clone();
                 crate::status_center::delete_then(cx, paths, permanent, move |cx| {
@@ -862,7 +870,9 @@ impl FolderView {
     /// The extension (with its dot) that the list hides for this entry, if any.
     fn hidden_extension(&self, ei: u32, cx: &App) -> Option<String> {
         let e = self.entry(ei);
-        let hidden = !cx.global::<crate::settings::Settings>().show_extensions && !e.is_dir() && !e.ext.is_empty();
+        let hidden = (!cx.global::<crate::settings::Settings>().show_extensions || crate::shell::desktop::names::extension_never_shown(&e.name))
+            && !e.is_dir()
+            && !e.ext.is_empty();
         hidden.then(|| e.name[e.stem_len()..].to_string())
     }
 

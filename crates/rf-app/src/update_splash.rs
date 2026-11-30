@@ -96,7 +96,11 @@ fn play(send: impl Fn(Arc<RenderImage>) -> bool) {
 /// installed place was looked at; a portable copy lives in a folder of its own, so its new window was never seen, and the splash
 /// stayed until its two minutes were up.
 fn installed_exe() -> Option<PathBuf> {
-    exe_from_args(std::env::args()).or_else(|| Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("rustyfiles").join("current").join("rustyfiles.exe")))
+    // (Explorer Neo installs to %LOCALAPPDATA%\ExplorerNeo; a copy of the older name to ...\rustyfiles)
+    exe_from_args(std::env::args()).or_else(|| {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        ["ExplorerNeo", "rustyfiles"].iter().map(|n| local.join(n).join("current")).find(|d| d.exists()).map(|d| rf_win::app_exe_in(&d))
+    })
 }
 
 /// The `--exe=<path>` among the arguments.

@@ -45,6 +45,8 @@ pub mod glass;
 pub mod hotkey;
 pub mod hash;
 pub mod indexer;
+// (Stephen's patch: searching through a running Everything)
+pub mod everything;
 pub mod inputlang;
 pub mod known;
 pub mod libraries;
@@ -83,6 +85,7 @@ pub mod wsearch;
 pub mod preview_host;
 pub mod props;
 pub mod propcols;
+pub mod quickaccess;
 pub mod recycle;
 pub mod recycle_settings;
 pub mod search;
@@ -153,4 +156,18 @@ pub fn process_age_ms() -> u64 {
         let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
         t(now).saturating_sub(t(created)) / 10_000
     }
+}
+
+/// Stephen's patch: the app's program as a published copy names it (`explorer_neo.exe`) and as a build names it (`rustyfiles.exe`).
+pub const APP_EXE_NAMES: [&str; 2] = ["explorer_neo.exe", "rustyfiles.exe"];
+
+/// The app's program in `dir`, under either of its names (the published one first); `rustyfiles.exe` there when neither is.
+pub fn app_exe_in(dir: &std::path::Path) -> std::path::PathBuf {
+    APP_EXE_NAMES.iter().map(|n| dir.join(n)).find(|p| p.exists()).unwrap_or_else(|| dir.join(APP_EXE_NAMES[1]))
+}
+
+/// The app's program next to the running one (DirectLook, the dialog's helpers).
+pub fn app_exe_beside_me() -> Option<std::path::PathBuf> {
+    let me = std::env::current_exe().ok()?;
+    Some(app_exe_in(me.parent()?))
 }

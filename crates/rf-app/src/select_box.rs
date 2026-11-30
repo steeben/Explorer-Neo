@@ -445,7 +445,12 @@ impl Render for SelectView {
                     .mb(px(m.pad_y))
                     .child(Input::new(input).prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary)))
             }))
-            .child(list)
+            // (Stephen's patch) Fluent's dropdown: the list fades in with a few pixels of drop (`crate::motion`)
+            .child(
+                v_flex().flex_1().min_h_0().relative().child(list).with_animation("select-in", crate::motion::enter(crate::motion::FAST), |el, t| {
+                    el.opacity(t).top(px(-crate::motion::DROP * (1. - t)))
+                }),
+            )
     }
 }
 

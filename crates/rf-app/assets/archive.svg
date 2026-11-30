@@ -1,0 +1,190 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    
+    <linearGradient id="purpleTop" x1="0" y1="0" x2="0.15" y2="1">
+      <stop offset="0%" stop-color="#762272" />
+      <stop offset="65%" stop-color="#9A2D91" />
+      <stop offset="100%" stop-color="#B941AF" />
+    </linearGradient>
+
+    
+    <linearGradient id="purpleSpine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#D457C9" />
+      <stop offset="16%" stop-color="#A6309B" />
+      <stop offset="76%" stop-color="#7D1E76" />
+      <stop offset="100%" stop-color="#4A0F47" />
+    </linearGradient>
+
+    <linearGradient id="blueSpine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5B92FF" />
+      <stop offset="16%" stop-color="#2962E0" />
+      <stop offset="76%" stop-color="#1A41B0" />
+      <stop offset="100%" stop-color="#0D2266" />
+    </linearGradient>
+
+    <linearGradient id="greenSpine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#56E056" />
+      <stop offset="16%" stop-color="#22B834" />
+      <stop offset="76%" stop-color="#148020" />
+      <stop offset="100%" stop-color="#0A4710" />
+    </linearGradient>
+
+    
+    <linearGradient id="pageGrad" x1="0" y1="0" x2="1" y2="0.6">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="55%" stop-color="#E4EEFC" />
+      <stop offset="100%" stop-color="#B8CEF0" />
+    </linearGradient>
+
+    
+    <linearGradient id="goldBand" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFF28A" />
+      <stop offset="35%" stop-color="#F5C316" />
+      <stop offset="78%" stop-color="#D98F06" />
+      <stop offset="100%" stop-color="#9E5B04" />
+    </linearGradient>
+
+    <linearGradient id="goldTopLabel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E0A514" />
+      <stop offset="45%" stop-color="#FFE875" />
+      <stop offset="100%" stop-color="#C9830A" />
+    </linearGradient>
+
+    
+    <linearGradient id="beltTopGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6B410B" />
+      <stop offset="75%" stop-color="#8A5612" />
+      <stop offset="100%" stop-color="#A66B1C" />
+    </linearGradient>
+
+    <linearGradient id="beltFrontGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#B0721E" />
+      <stop offset="8%" stop-color="#8A5512" />
+      <stop offset="65%" stop-color="#73450C" />
+      <stop offset="92%" stop-color="#593307" />
+      <stop offset="100%" stop-color="#3E2204" />
+    </linearGradient>
+
+    
+    <linearGradient id="beltShadowL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.34" />
+    </linearGradient>
+    <linearGradient id="beltShadowR" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </linearGradient>
+
+    
+    <linearGradient id="buckleGrad" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="35%" stop-color="#DDE4EC" />
+      <stop offset="70%" stop-color="#A5B2C0" />
+      <stop offset="100%" stop-color="#6F7C8A" />
+    </linearGradient>
+
+    <linearGradient id="prongGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7B8794" />
+      <stop offset="40%" stop-color="#FFFFFF" />
+      <stop offset="75%" stop-color="#CBD5E1" />
+      <stop offset="100%" stop-color="#52606D" />
+    </linearGradient>
+  </defs>
+
+  
+  <g id="book-green">
+    
+    <polygon points="30,138 60,170 60,212 30,180" fill="url(#pageGrad)" />
+    
+    <path d="M 26 176 L 60 212 L 60 216 L 26 180 Q 25 178 26 176 Z" fill="#0E5E17" />
+    
+    <path d="M 60 170 L 222 170 Q 230 170 230 178 L 230 208 Q 230 216 222 216 L 60 216 Z" fill="url(#greenSpine)" />
+    
+    <rect x="61" y="171.5" width="165" height="2" rx="1" fill="#FFFFFF" fill-opacity="0.32" />
+    
+    <rect x="60" y="170" width="2" height="46" fill="#000000" fill-opacity="0.18" />
+    
+    <rect x="70" y="176" width="8" height="34" rx="1.2" fill="url(#goldBand)" />
+    <rect x="83" y="176" width="8" height="34" rx="1.2" fill="url(#goldBand)" />
+  </g>
+
+  
+  <g id="book-blue">
+    
+    <polygon points="30,92 60,124 60,166 30,134" fill="url(#pageGrad)" />
+    
+    <path d="M 26 130 L 60 166 L 60 170 L 26 134 Q 25 132 26 130 Z" fill="#102C7A" />
+    
+    <path d="M 60 124 L 222 124 Q 230 124 230 132 L 230 162 Q 230 170 222 170 L 60 170 Z" fill="url(#blueSpine)" />
+    
+    <rect x="61" y="125.5" width="165" height="2" rx="1" fill="#FFFFFF" fill-opacity="0.32" />
+    
+    <rect x="60" y="124" width="2" height="46" fill="#000000" fill-opacity="0.18" />
+    
+    <rect x="70" y="130" width="8" height="34" rx="1.2" fill="url(#goldBand)" />
+    <rect x="83" y="130" width="8" height="34" rx="1.2" fill="url(#goldBand)" />
+  </g>
+
+  
+  <g id="book-purple">
+    
+    <polygon points="30,46 60,78 60,120 30,88" fill="url(#pageGrad)" />
+    
+    <path d="M 26 84 L 60 120 L 60 124 L 26 88 Q 25 86 26 84 Z" fill="#52124E" />
+    
+    <path d="M 26 42 L 188 42 Q 195 42 200 47 L 228 75 Q 230 77 230 78 L 60 78 Z" fill="url(#purpleTop)" />
+    
+    <path d="M 26 42 L 60 78 L 60 81 L 26 45 Z" fill="#591555" />
+    
+    <path d="M 45 48 L 76 48 Q 79 48 81 50 L 99 69 Q 100 71 98 71 L 67 71 Q 64 71 62 69 L 44 50 Q 43 48 45 48 Z" fill="url(#goldTopLabel)" stroke="#B87A08" stroke-width="1" />
+    
+    <path d="M 60 78 L 222 78 Q 230 78 230 86 L 230 116 Q 230 124 222 124 L 60 124 Z" fill="url(#purpleSpine)" />
+    
+    <rect x="61" y="78" width="166" height="2.5" rx="1.25" fill="#FFFFFF" fill-opacity="0.34" />
+    
+    <rect x="60" y="78" width="2" height="46" fill="#000000" fill-opacity="0.18" />
+    
+    <rect x="70" y="84" width="8" height="34" rx="1.2" fill="url(#goldBand)" />
+    <rect x="83" y="84" width="8" height="34" rx="1.2" fill="url(#goldBand)" />
+  </g>
+
+  
+  <polygon points="97,42 102,42 136,78 131,78" fill="#000000" fill-opacity="0.22" />
+  <rect x="128" y="78" width="8" height="138" fill="url(#beltShadowL)" />
+  <rect x="168" y="78" width="8" height="138" fill="url(#beltShadowR)" />
+
+  
+  <g id="belt">
+    
+    <path d="M 102 42 Q 102 40 105 40 L 131 40 Q 134 40 135 42 L 168 78 L 136 78 Z" fill="url(#beltTopGrad)" />
+    
+    <path d="M 136 78 L 168 78 L 168 217 Q 168 221 164 221 L 140 221 Q 136 221 136 217 Z" fill="url(#beltFrontGrad)" />
+    
+    <rect x="137" y="77.5" width="30" height="2.5" rx="1.25" fill="#FDE68A" fill-opacity="0.28" />
+
+    
+    <circle cx="152" cy="136" r="3.2" fill="#2A1603" />
+    <circle cx="152" cy="150" r="3.2" fill="#2A1603" />
+    <path d="M 149.2 151.5 A 3.2 3.2 0 0 0 154.8 151.5" fill="none" stroke="#B0721E" stroke-width="0.9" stroke-opacity="0.45" />
+  </g>
+
+  
+  <g id="buckle">
+    
+    <path fill-rule="evenodd" fill="#000000" fill-opacity="0.32" d="M 133 117 L 171 117 Q 180 117 180 126 L 180 160 Q 180 169 171 169 L 133 169 Q 124 169 124 160 L 124 126 Q 124 117 133 117 Z
+             M 137 126 Q 133 126 133 130 L 133 156 Q 133 160 137 160 L 167 160 Q 171 160 171 156 L 171 130 Q 171 126 167 126 Z" transform="translate(-1.5, 2.5)" />
+
+    
+    <path fill-rule="evenodd" fill="url(#buckleGrad)" stroke="#52606D" stroke-width="0.8" d="M 133 115 L 171 115 Q 180 115 180 124 L 180 158 Q 180 167 171 167 L 133 167 Q 124 167 124 158 L 124 124 Q 124 115 133 115 Z
+             M 137 124 Q 133 124 133 128 L 133 154 Q 133 158 137 158 L 167 158 Q 171 158 171 154 L 171 128 Q 171 124 167 124 Z" />
+
+    
+    <path d="M 133 116.2 L 171 116.2 Q 178.8 116.2 178.8 124" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-opacity="0.8" stroke-linecap="round" />
+    <path d="M 133 156 Q 133 158.8 137 158.8 L 167 158.8 Q 171 158.8 171 156" fill="none" stroke="#FFFFFF" stroke-width="1" stroke-opacity="0.55" stroke-linecap="round" />
+
+    
+    <rect x="148.5" y="119" width="6.5" height="20.5" rx="3.25" fill="#000000" fill-opacity="0.34" />
+    
+    <rect x="149.25" y="117.5" width="5.5" height="20.5" rx="2.75" fill="url(#prongGrad)" stroke="#475569" stroke-width="0.7" />
+  </g>
+</svg>

@@ -43,6 +43,23 @@ pub fn is_open(cx: &App) -> bool {
 pub fn close(cx: &mut App) {
     if let Some(w) = host(cx).window.take() {
         gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+        // (Stephen's patch: its content fades out first, then the window goes)
+        if crate::motion::enabled()
+            && let Some(view) = w.downcast::<FlyoutView>()
+            && view
+                .update(cx, |v, _, cx| {
+                    v.leaving = Some(Instant::now());
+                    crate::motion::drive(&mut v.ticker, crate::motion::EXIT, cx);
+                })
+                .is_ok()
+        {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(crate::motion::EXIT + Duration::from_millis(20)).await;
+                let _ = cx.update(|cx| w.update(cx, |_, window, _| window.remove_window()));
+            })
+            .detach();
+            return;
+        }
         let _ = w.update(cx, |_, window, _| window.remove_window());
     }
 }
@@ -79,6 +96,9 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
         Some((liquid, bg, opaque)) => (liquid, opaque, bg),
         None => (liquid, explorer_style, if explorer_style { WindowBackgroundAppearance::Opaque } else { crate::theme::popup_material(liquid) }),
     };
+    // (Stephen's patch: with the main windows on the custom Acrylic, the flyout is on Acrylic too, with the same washes)
+    let (explorer_style, backdrop) =
+        if crate::theme::popups_follow_acrylic() && !liquid { (false, crate::theme::popup_material(false)) } else { (explorer_style, backdrop) };
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(width), px(80.))))),
         display_id: crate::theme::popup_display(owner, cx),
@@ -89,7 +109,9 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: backdrop,
+        // (Stephen's patch: an opaque panel is the rounded card itself; the window around it is see-through, as the menus' are,
+        // or its square corners showed lighter outside the card's round ones)
+        window_background: if backdrop == WindowBackgroundAppearance::Opaque { WindowBackgroundAppearance::Transparent } else { backdrop },
         ..Default::default()
     };
     // the app window keeps its active look (Mica, caption) while the flyout has focus
@@ -100,6 +122,10 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
             if let RawWindowHandle::Win32(h) = h.as_raw() {
                 rf_win::window::set_dark_mode(h.hwnd.get(), dark);
                 crate::glass::keep_out_of_capture(h.hwnd.get());
+                // (Stephen's patch: the main window's corners, not the small ones of a menu)
+                if !explorer_style && !liquid {
+                    rf_win::window::set_round_corners(h.hwnd.get());
+                }
             }
         }
         cx.new(|cx| FlyoutView::new(key, width, body, liquid.then_some(dark), explorer_style, w, cx))
@@ -127,6 +153,11 @@ struct FlyoutView {
     glass: Option<PopupGlass>,
     _watch: Option<Task<()>>,
     _subs: Vec<Subscription>,
+    /// Stephen's patch: when it opened and when it began to close (its content drops in and fades out: `crate::motion`), and the task
+    /// that draws it meanwhile.
+    born: Instant,
+    leaving: Option<Instant>,
+    ticker: Option<Task<()>>,
 }
 
 impl FlyoutView {
@@ -157,7 +188,9 @@ impl FlyoutView {
         window.focus(&focus, cx);
         let glass = liquid.map(|dark| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
         let watch = glass.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        Self { key, width, body, explorer_style, focus, glass, _watch: watch, _subs: subs }
+        let mut ticker = None;
+        crate::motion::drive(&mut ticker, crate::motion::FAST, cx);
+        Self { key, width, body, explorer_style, focus, glass, _watch: watch, _subs: subs, born: Instant::now(), leaving: None, ticker }
     }
 }
 
@@ -173,6 +206,7 @@ impl Render for FlyoutView {
             .size_full()
             .when(self.explorer_style, |d| d.rounded(crate::theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
             .when(!self.explorer_style, |d| d.when_some(fill, |d, f| d.bg(f)))
+            .map(|d| if !self.explorer_style && self.glass.is_none() && crate::theme::popups_follow_acrylic() { crate::theme::with_acrylic_layers(&p, d) } else { d })
             .track_focus(&self.focus)
             .text_color(p.text)
             .on_key_down(|ev: &KeyDownEvent, _, cx| {
@@ -181,7 +215,12 @@ impl Render for FlyoutView {
                 }
             })
             .child(
-                div().relative().w_full().child(content).child(
+                div().relative().w_full().map(|d| {
+                    // (Stephen's patch) in: a fade and a few pixels of drop over Fluent's 167 ms; out: a fade over 110 ms
+                    let t = crate::motion::progress(self.born, crate::motion::FAST, crate::motion::ease_enter);
+                    let out = self.leaving.map_or(0., |since| crate::motion::progress(since, crate::motion::EXIT, |x| x));
+                    d.opacity(t * (1. - out)).top(px(-crate::motion::DROP * (1. - t)))
+                }).child(content).child(
                     // the window follows the content's height
                     canvas(
                         move |b, window, _| {

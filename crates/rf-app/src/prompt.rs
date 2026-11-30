@@ -74,10 +74,23 @@ pub struct DialogView {
     snap_ix: Option<usize>,
     snap_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     _sub: Option<Subscription>,
+    /// Stephen's patch: the dialog was closed at this moment and is fading out (`crate::motion::EXIT`). It is only a picture then:
+    /// it has given the keyboard back, takes no click and no key, and what is under it is used as if it were gone.
+    leaving: Option<std::time::Instant>,
 }
 
 struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>)>);
 impl Global for Host {}
+
+/// The dialog that was closed last, while it fades out (see `DialogView::leaving`).
+struct Leaving(Option<(AnyWindowHandle, Entity<DialogView>, std::time::Instant)>);
+impl Global for Leaving {}
+
+/// The dialog of this window that is fading out, if one is.
+pub fn leaving(window: &Window, cx: &App) -> Option<Entity<DialogView>> {
+    let (handle, view, since) = cx.try_global::<Leaving>()?.0.as_ref()?;
+    (*handle == window.window_handle() && since.elapsed() < crate::motion::EXIT).then(|| view.clone())
+}
 
 /// Shows a dialog. `input = Some(initial)` adds a text box (Enter = first Primary button).
 pub fn show(
@@ -191,6 +204,7 @@ fn show_inner(
             snap_ix,
             snap_at: Rc::new(Cell::new(None)),
             _sub: sub,
+            leaving: None,
         }
     });
     // Windows' "Snap To" (Mouse settings: "Automatically move pointer to the default button in a dialog box", issue 148): its own
@@ -231,8 +245,27 @@ pub fn current(window: &Window, cx: &App) -> Option<Entity<DialogView>> {
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
-    let Some(Some((_, _, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    let Some(Some((handle, view, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
     cx.set_global(Host(None));
+    // (a quick fade out, as a picture: see `DialogView::leaving`)
+    if crate::motion::enabled() {
+        let now = std::time::Instant::now();
+        // (closed from inside its own button the view is being updated: the mark is set a moment later, before the next frame)
+        let marked = view.clone();
+        cx.defer(move |cx| marked.update(cx, |d, _| d.leaving = Some(now)));
+        cx.set_global(Leaving(Some((handle, view, now))));
+        // (and it is let go once it has faded: one more frame without it)
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(crate::motion::EXIT + std::time::Duration::from_millis(30)).await;
+            cx.update(|cx| {
+                if cx.try_global::<Leaving>().is_some_and(|l| l.0.as_ref().is_some_and(|(_, _, at)| *at == now)) {
+                    cx.set_global(Leaving(None));
+                    cx.refresh_windows();
+                }
+            });
+        })
+        .detach();
+    }
     if let Some(f) = restore {
         window.focus(&f, cx);
     }
@@ -245,6 +278,10 @@ impl DialogView {
     }
 
     fn press(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // (a dialog that is fading out answers nothing)
+        if self.leaving.is_some() {
+            return;
+        }
         let Some(b) = self.buttons.get(ix) else { return };
         let (run, value) = (b.run.clone(), self.value(cx));
         match run(value, window, cx) {
@@ -318,6 +355,12 @@ impl DialogView {
 impl Render for DialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        // (fading out: opacity alone, linear, over `motion::EXIT`; frames only until it is gone)
+        let gone = self.leaving.map(|since| (since.elapsed().as_secs_f32() / crate::motion::EXIT.as_secs_f32()).min(1.0));
+        if gone.is_some_and(|g| g < 1.0) {
+            window.request_animation_frame();
+        }
+        let leaving = gone.is_some();
         let mut buttons = h_flex().gap_2().justify_end();
         for (ix, b) in self.buttons.iter().enumerate() {
             let (bg, fg) = match b.kind {
@@ -396,12 +439,16 @@ impl Render for DialogView {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.35))
+            .when_some(gone, |d, g| d.opacity(1.0 - g))
             .track_focus(&self.focus)
             .key_context(crate::actions::DIALOG_CTX)
             .on_action(cx.listener(|this, _: &crate::actions::DialogNext, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::DialogPrev, window, cx| this.step(-1, window, cx)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(!leaving, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.leaving.is_some() {
+                    return;
+                }
                 // (the text box keeps its own keys while it has the keyboard)
                 let in_box = this.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
                 match ev.keystroke.key.as_str() {
@@ -478,7 +525,7 @@ impl Render for DialogView {
                             .when(!self.checks.is_empty(), |d| d.child(self.check_list(&p, cx))),
                     )
                     .child(div().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(buttons))
-                    .with_animation("dialog-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| {
+                    .with_animation("dialog-in", crate::motion::enter(crate::motion::LARGE), |el, t| {
                         el.opacity(t).mt(px(10. * (1. - t)))
                     }),
             )

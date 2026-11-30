@@ -363,7 +363,7 @@ unsafe fn read_menu(
         let mut buf = [0u16; 512];
         let mut mii = MENUITEMINFOW {
             cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-            fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING | MIIM_BITMAP | MIIM_CHECKMARKS,
+            fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING | MIIM_BITMAP | MIIM_CHECKMARKS | windows::Win32::UI::WindowsAndMessaging::MIIM_DATA,
             dwTypeData: PWSTR(buf.as_mut_ptr()),
             cch: (buf.len() - 1) as u32,
             ..Default::default()
@@ -426,7 +426,8 @@ unsafe fn read_menu(
             label,
             hint,
             verb,
-            icon: unsafe { item_icon(&mii) },
+            // (Stephen's patch: an icon the handler paints itself, NVIDIA App's, is asked of it into a bitmap of ours)
+            icon: unsafe { item_icon(&mii).or_else(|| owner_drawn_icon(cm3, cm2, &mii)) },
             enabled: !mii.fState.contains(MFS_DISABLED),
             separator: false,
             children,
@@ -440,6 +441,91 @@ unsafe fn read_menu(
 /// check marks are real check marks, not icons.
 unsafe fn item_icon(mii: &windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW) -> Option<ShellIcon> {
     unsafe { bitmap_bgra(mii.hbmpItem, 1).or_else(|| bitmap_bgra(mii.hbmpUnchecked, 2)) }
+}
+
+/// An item whose bitmap is `HBMMENU_CALLBACK`: its handler draws the picture when the menu is painted (`WM_MEASUREITEM`,
+/// `WM_DRAWITEM`). It is asked to draw it here, into a 32-bit bitmap of our own (Stephen's patch: NVIDIA App's icon).
+unsafe fn owner_drawn_icon(
+    cm3: Option<&IContextMenu3>,
+    cm2: Option<&IContextMenu2>,
+    mii: &windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW,
+) -> Option<ShellIcon> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ, SelectObject,
+    };
+    use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODA_DRAWENTIRE, ODT_MENU, ODS_DEFAULT};
+    if mii.hbmpItem.0 as isize != -1 {
+        return None;
+    }
+    let send = |msg: u32, lp: LPARAM| unsafe {
+        if let Some(c3) = cm3 {
+            let mut res = LRESULT(0);
+            c3.HandleMenuMsg2(msg, WPARAM(0), lp, Some(&mut res)).is_ok()
+        } else if let Some(c2) = cm2 {
+            c2.HandleMenuMsg(msg, WPARAM(0), lp).is_ok()
+        } else {
+            false
+        }
+    };
+    // how big the handler wants the picture (most say 16 x 16 at 100 %)
+    let mut mis = MEASUREITEMSTRUCT { CtlType: ODT_MENU, itemID: mii.wID, itemData: mii.dwItemData, ..Default::default() };
+    send(WM_MEASUREITEM, LPARAM(&mut mis as *mut _ as isize));
+    let size = (mis.itemWidth.max(mis.itemHeight) as i32).clamp(16, 64);
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(dib) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        let old = SelectObject(dc, HGDIOBJ(dib.0));
+        let mut dis = DRAWITEMSTRUCT {
+            CtlType: ODT_MENU,
+            itemID: mii.wID,
+            itemAction: ODA_DRAWENTIRE,
+            itemState: ODS_DEFAULT,
+            hDC: dc,
+            rcItem: windows::Win32::Foundation::RECT { left: 0, top: 0, right: size, bottom: size },
+            itemData: mii.dwItemData,
+            ..Default::default()
+        };
+        let drawn = send(WM_DRAWITEM, LPARAM(&mut dis as *mut _ as isize));
+        let n = (size * size * 4) as usize;
+        let mut buf = vec![0u8; n];
+        if !bits.is_null() {
+            std::ptr::copy_nonoverlapping(bits as *const u8, buf.as_mut_ptr(), n);
+        }
+        SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(dc);
+        if !drawn || buf.iter().all(|b| *b == 0) {
+            return None;
+        }
+        // (a picture drawn with no alpha: what is not black is opaque)
+        if buf.chunks_exact(4).all(|p| p[3] == 0) {
+            for p in buf.chunks_exact_mut(4) {
+                if p[0] | p[1] | p[2] != 0 {
+                    p[3] = 255;
+                }
+            }
+        }
+        Some(ShellIcon { width: size as u32, height: size as u32, bgra: buf })
+    }
 }
 
 /// Reads a menu item bitmap as BGRA; `None` below `min_bits` bits a pixel. Special `HBMMENU_*` values (owner-drawn callbacks,

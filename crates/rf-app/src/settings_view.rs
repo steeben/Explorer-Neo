@@ -41,17 +41,25 @@ pub enum Page {
     Speed,
     Organizer,
     About,
+    /// Stephen's patch: Windows 11's "Context menu" settings.
+    ContextMenu,
+    /// Stephen's patch: the developer's tools (the Glass lab), shown from About > Developer options.
+    Developer,
+    /// Stephen's patch: the sidebar's settings, and which of its sections show.
+    Sidebar,
 }
 
-const PAGES: [(Page, L, &str); 17] = [
+const PAGES: [(Page, L, &str); 20] = [
     (Page::General, L::Settings, "Genel"),
     (Page::Appearance, L::Palette, "Görünüm"),
     (Page::Dock, L::PanelBottom, "Dock"),
     (Page::Desktop, L::Monitor, "Masaüstü"),
     (Page::Layout, L::LayoutGrid, "Sayfa düzeni"),
+    (Page::Sidebar, L::PanelLeft, "Sidebar"),
     (Page::Files, L::Folder, "Dosyalar ve klasörler"),
     (Page::FileTypes, L::FileType, "Dosya türleri"),
     (Page::Actions, L::Keyboard, "Eylemler"),
+    (Page::ContextMenu, L::SquareMenu, "Context menu"),
     (Page::Tags, L::Tag, "Etiketler"),
     (Page::Look, L::Eye, "DirectLook"),
     (Page::Search, L::Search, "HyperSearch"),
@@ -61,6 +69,7 @@ const PAGES: [(Page, L, &str); 17] = [
     (Page::Speed, L::Gauge, "Hız testi"),
     (Page::Organizer, L::WandSparkles, "Dosya düzenleyici"),
     (Page::About, L::Info, "Hakkında"),
+    (Page::Developer, L::Code, "Developer"),
 ];
 
 /// The pages that are experimental: marked with a small "Deneysel" pill in the page list and "(deneysel)" in their title. The mark is
@@ -240,7 +249,10 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         }
         Page::Speed => crate::bench_view::page(p, cx),
         Page::Organizer => crate::organizer::page::page(p, cx),
+        Page::ContextMenu => context_menu_page(p, s, cx),
         Page::About => about(p, cx),
+        Page::Developer => developer(p, s),
+        Page::Sidebar => sidebar_page(p, s, cx),
     }
 }
 
@@ -311,7 +323,10 @@ pub(crate) fn dropdown<T: Copy + PartialEq + 'static>(id: &'static str, p: &Pale
 /// to the system pictures. The pack list is read when the menu opens, so a newly installed pack shows without a restart.
 fn icon_pack_dropdown(p: &Palette) -> AnyElement {
     let current = settings::icon_theme_pack();
-    let label: SharedString = if current.is_empty() {
+    let own = settings::own_glyphs();
+    let label: SharedString = if own {
+        "Rustyfiles".into()
+    } else if current.is_empty() {
         t!("Yerel (varsayılan)").into()
     } else {
         current.clone().into()
@@ -319,14 +334,21 @@ fn icon_pack_dropdown(p: &Palette) -> AnyElement {
     select_box("icon-theme-pack", p, label, move |_| {
         crate::icon_theme::refresh_packs();
         let none_label: SharedString = t!("Yerel (varsayılan)").into();
-        let mut out = vec![Choice::new(none_label, current.is_empty(), |_, cx| {
+        let mut out = vec![Choice::new(none_label, current.is_empty() && !own, |_, cx| {
             settings::update(cx, |s| {
                 s.icon_theme = IconThemePref::Windows;
                 s.icon_theme_pack.clear();
             });
         })];
+        // (Stephen's patch: the app's own glyphs, as it had them before Windows' pictures)
+        out.push(Choice::new("Rustyfiles", own, |_, cx| {
+            settings::update(cx, |s| {
+                s.icon_theme = IconThemePref::Rustyfiles;
+                s.icon_theme_pack.clear();
+            });
+        }));
         for name in crate::icon_theme::available_packs() {
-            let selected = name == current;
+            let selected = name == current && !own;
             let pack = name.clone();
             out.push(Choice::new(name, selected, move |_, cx| {
                 settings::update(cx, |s| {
@@ -558,6 +580,29 @@ fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> Any
     found_mark(title, p, row).into_any_element()
 }
 
+/// A sub-row with a picture before its title (Stephen's patch: the app extensions' list, with each extension's own icon).
+fn sub_pictured(p: &Palette, picture: Option<std::path::PathBuf>, title: &str, control: AnyElement) -> AnyElement {
+    note_setting(title, None);
+    let row = h_flex()
+        .min_h(px(48.))
+        .pl(px(56.))
+        .pr_4()
+        .py_2()
+        .gap_x_4()
+        .items_center()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w(px(WORDS_MIN))
+                .gap_3()
+                .items_center()
+                .child(div().size(px(20.)).flex_shrink_0().flex().items_center().justify_center().children(picture.map(|f| gpui_kit::img(f).size(px(20.)))))
+                .child(div().text_sm().child(title.to_string())),
+        )
+        .child(beside(control));
+    found_mark(title, p, row).into_any_element()
+}
+
 pub(crate) fn section(p: &Palette, title: &str) -> AnyElement {
     div().pt_5().pb_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title.to_string()).into_any_element()
 }
@@ -621,7 +666,12 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     // reports the row's place on every paint instead. The page is only built for the active tab; the workspace names the one pane that
     // owns the lens and takes the lens out when no pane does.
     let lens = lens_owner && crate::glass::shown(crate::look::window::hwnd_of(window));
+    let dev = cx.global::<Settings>().developer_options;
     for (i, (pg, icon, label)) in PAGES.iter().copied().enumerate() {
+        // (Stephen's patch: the Developer page only with About > Developer options on)
+        if pg == Page::Developer && !dev && page != Page::Developer {
+            continue;
+        }
         let on = pg == page;
         nav = nav.child(
             h_flex()
@@ -1071,6 +1121,93 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v
 }
 
+/// Stephen's patch: Windows 11's Settings > Personalization > Context menu, for the Windows look's menu.
+fn context_menu_page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
+    let t = crate::i18n::t;
+    let mut v: Vec<AnyElement> = Vec::new();
+    v.push(section(p, t("File actions")));
+    v.push(div().pb_2().text_sm().text_color(p.text_secondary).child(t("Available context menu options depend on the selected file type. Only relevant items will be displayed.")).into_any_element());
+    v.push(card(p, L::Send, t("Send to"), None, sw("w11-sendto", p, s.menu.send_to, |s, v| s.menu.send_to = v)));
+    v.push(card(p, L::Printer, t("Print"), None, sw("w11-print", p, s.menu.print, |s, v| s.menu.print = v)));
+    v.push(card(p, L::SquareArrowOutUpRight, t("Create shortcut"), None, sw("w11-shortcut", p, s.menu.create_shortcut, |s, v| s.menu.create_shortcut = v)));
+    v.push(card(p, L::ClipboardCopy, t("Copy as path"), None, sw("w11-path", p, s.menu.copy_path, |s, v| s.menu.copy_path = v)));
+    v.push(card(
+        p,
+        L::RotateCw,
+        t("Rotate image"),
+        Some(t("For image files, shows Rotate left and Rotate right in the context menu")),
+        sw("w11-rotate", p, s.menu.rotate_image, |s, v| s.menu.rotate_image = v),
+    ));
+    let (pp, m) = (*p, s.menu.clone());
+    v.push(expander(
+        "w11-ext",
+        p,
+        L::Blocks,
+        t("App extensions"),
+        Some(t("Choose which app extensions appear in the main context menu instead of in a submenu")),
+        None,
+        move || {
+            let mut rows = vec![sub(
+                &pp,
+                t("Show app extensions submenu"),
+                Some(t("When this is on, app extensions that aren't in the main context menu appear in a submenu. When it's off, they don't appear in the context menu.")),
+                switch("w11-ext-sub", &pp, m.ext_submenu, {
+                    let on = m.ext_submenu;
+                    move |_, cx| settings::update(cx, |s| s.menu.ext_submenu = !on)
+                }),
+            )];
+            // the apps that add commands to the menu, as Windows' own page lists them, each with its logo
+            let apps = rf_win::pkgverbs::apps();
+            for (i, app) in apps.into_iter().enumerate() {
+                let on = m.pinned_apps.contains(&app.family);
+                let family = app.family.clone();
+                rows.push(sub_pictured(
+                    &pp,
+                    app.logo.clone(),
+                    &app.name,
+                    switch(("w11-ext-pin", i), &pp, on, move |_, cx| {
+                        let family = family.clone();
+                        settings::update(cx, move |s| {
+                            if let Some(i) = s.menu.pinned_apps.iter().position(|p| *p == family) {
+                                s.menu.pinned_apps.remove(i);
+                            } else {
+                                s.menu.pinned_apps.push(family);
+                            }
+                        })
+                    }),
+                ));
+            }
+            rows
+        },
+        cx,
+    ));
+    v.push(section(p, t("Additional options")));
+    v.push(card(
+        p,
+        L::Menu,
+        t("Use legacy menu"),
+        Some(t("Right-clicking opens the full classic context menu, as Shift+right-click does")),
+        sw("w11-legacy", p, s.menu.legacy, |s, v| s.menu.legacy = v),
+    ));
+    v.push(card(
+        p,
+        L::ListOrdered,
+        t("Arrange primary actions inline"),
+        Some(t("Show cut, copy, paste, rename, share, and delete inline in the menu")),
+        sw("w11-inline", p, s.menu.inline_primary, |s, v| s.menu.inline_primary = v),
+    ));
+    v.push(card(
+        p,
+        L::Settings2,
+        t("Show \u{201c}Customize menu\u{201d} on the context menu"),
+        Some(t("Adds a shortcut to this page at the bottom of the context menu.")),
+        sw("w11-customize", p, s.menu.show_customize, |s, v| s.menu.show_customize = v),
+    ));
+    v.push(card(p, L::SquareArrowOutUpRight, t("Show more options"), Some(t("Show legacy context menu")), sw("w11-more", p, s.menu.show_more_options, |s, v| s.menu.show_more_options = v)));
+    v.push(card(p, L::Wrench, t("Move Properties to the bottom of the context menu"), None, sw("w11-props", p, s.menu.properties_bottom, |s, v| s.menu.properties_bottom = v)));
+    v
+}
+
 /// Background tint presets (Files' "Background color").
 const TINTS: [(&str, u32); 15] = [
     ("Altın sarısı", 0xC19C00),
@@ -1366,6 +1503,9 @@ impl Hg {
         }
     }
 }
+
+/// The background colour's strength slider (apart from the HyperGlass ones, 0..=4, the dock's, 5, and the Backdrop lab's, 300 and up).
+const TINT_SLIDER_ID: usize = 400;
 
 /// Width of a slider's track and the thumb's size, in logical px.
 const SLIDER_W: f32 = 220.;
@@ -1747,6 +1887,14 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             None,
             sw("windows-file-explorer-theme", p, s.windows_file_explorer_theme, |s, v| s.windows_file_explorer_theme = v),
         ),
+        // (Stephen's patch)
+        card(
+            p,
+            L::FileArchive,
+            crate::i18n::t("Colorize compressed folder headers"),
+            Some(crate::i18n::t("Colors the app's headers blue so you can easily tell when you're in a compressed folder.")),
+            sw("colorize-archives", p, s.colorize_archives, |s, v| s.colorize_archives = v),
+        ),
         card(
             p,
             L::Minimize2,
@@ -1766,11 +1914,20 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             L::Image,
             t!("Uygulama simgesi"),
             Some(t!("Başlat menüsündeki, masaüstündeki ve görev çubuğuna sabitlenmiş rustyfiles kısayollarının simgesi. Güncellemelerden sonra da kalır.")),
-            h_flex()
-                .gap_2()
-                .child(button("app-icon-pick", p, t!("Seç…"), |window, cx| crate::app_icon::pick(window, cx)))
-                .when(s.app_icon.is_some(), |d| d.child(button("app-icon-default", p, t!("Varsayılan"), |_, cx| crate::app_icon::set(None, cx))))
-                .into_any_element(),
+            {
+                // (Stephen's patch: the program's own, File Explorer's, or a file of the user's; the one in use is marked)
+                let windows = crate::app_icon::explorer_exe();
+                let is_windows = s.app_icon.is_some() && s.app_icon == windows;
+                let (is_default, is_own) = (s.app_icon.is_none(), s.app_icon.is_some() && !is_windows);
+                let pp = *p;
+                let marked = move |on: bool, el: AnyElement| div().rounded(theme::RADIUS).border_1().border_color(if on { pp.accent } else { transparent_black() }).child(el);
+                h_flex()
+                    .gap_2()
+                    .child(marked(is_default, button("app-icon-default", p, t!("Varsayılan"), |_, cx| crate::app_icon::set(None, cx))))
+                    .child(marked(is_windows, button("app-icon-windows", p, "Windows", move |_, cx| crate::app_icon::set(crate::app_icon::explorer_exe(), cx))))
+                    .child(marked(is_own, button("app-icon-pick", p, crate::i18n::t("Upload…"), |window, cx| crate::app_icon::pick(window, cx))))
+                    .into_any_element()
+            },
         ),
         card(
             p,
@@ -1787,6 +1944,10 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // tint swatches
     let tint = s.tint;
     let pp = *p;
+    // (Stephen's patch) the colour's strength, a slider under the swatches
+    let tint_strength = s.tint_opacity.min(100);
+    let tint_focus = hg_focus(cx, TINT_SLIDER_ID);
+    let tint_dragging = slider_dragged(cx, TINT_SLIDER_ID);
     let swatch_now: AnyElement = match tint {
         Some(c) => div().size(px(20.)).rounded(px(4.)).bg(rgb(c)).border_1().border_color(p.border).into_any_element(),
         None => div().text_sm().text_color(p.text_secondary).child(t!("Varsayılan")).into_any_element(),
@@ -1828,7 +1989,28 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             for (i, (name, c)) in TINTS.iter().enumerate() {
                 grid = grid.child(tile(i + 1, crate::i18n::t(name).to_string(), Some(*c), tint == Some(*c)));
             }
-            vec![grid.into_any_element()]
+            let spec = SliderSpec {
+                id: TINT_SLIDER_ID,
+                max: 100,
+                big: 10,
+                get: std::rc::Rc::new(|cx| cx.global::<Settings>().tint_opacity.min(100)),
+                apply: std::rc::Rc::new(|v, cx| {
+                    if cx.global::<Settings>().tint_opacity != v {
+                        settings::update_live(cx, |s| s.tint_opacity = v);
+                    }
+                }),
+                release: None,
+            };
+            let control = h_flex()
+                .gap_3()
+                .items_center()
+                .child(slider_for(spec, &pp, tint_strength, tint_focus, tint_dragging))
+                .child(div().w(px(40.)).flex_shrink_0().text_right().text_sm().text_color(pp.text_secondary).child(format!("{tint_strength}%")))
+                .into_any_element();
+            vec![
+                grid.into_any_element(),
+                sub(&pp, crate::i18n::t("Opacity"), Some(crate::i18n::t("How strongly the colour covers the window, the address bar and the selected tab")), control),
+            ]
         },
         cx,
     ));
@@ -1962,6 +2144,8 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let space = s.sidebar_drive_space;
     let (tree_on, tree_follow) = (s.sidebar_tree, s.sidebar_tree_follow);
     let pp = *p;
+    // (Stephen's patch: these are on the Sidebar page now)
+    if false {
     v.push(expander(
         "sidebar",
         p,
@@ -2005,6 +2189,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         },
         cx,
     ));
+    }
     let (bar_hidden, bar_extra) = (s.toolbar_hidden.clone(), s.toolbar_extra.clone());
     let commands = s.toolbar_commands.clone();
     let explorer = s.windows_file_explorer_theme;
@@ -2410,6 +2595,21 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         sw("overlays", p, s.show_overlays, |s, v| s.show_overlays = v),
     ));
     v.push(card(p, L::SquareCheck, t!("Seçerken onay kutularını göster"), None, sw("checkboxes", p, s.show_checkboxes, |s, v| s.show_checkboxes = v)));
+    // (Stephen's patch)
+    v.push(card(
+        p,
+        L::Rows3,
+        crate::i18n::t("Alternating row stripes"),
+        Some(crate::i18n::t("A faint band behind every second row of the details list")),
+        sw("row-stripes", p, s.row_stripes, |s, v| s.row_stripes = v),
+    ));
+    v.push(card(
+        p,
+        L::CloudOff,
+        crate::i18n::t("Fade files that are online only"),
+        Some(crate::i18n::t("Cloud files that are not downloaded to this PC are drawn greyed out, like hidden files")),
+        sw("dim-cloud", p, s.dim_cloud_files, |s, v| s.dim_cloud_files = v),
+    ));
 
     v.push(section(p, t!("Davranışlar")));
     v.push(card(
@@ -2536,6 +2736,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(&name_index_status()),
         sw("name-index", p, s.name_index, |s, v| s.name_index = v),
     ));
+    // (Stephen's patch)
+    let everything_note = if s.use_everything && !rf_win::everything::available() {
+        crate::i18n::t("Everything is not running: the built-in index is used until it is")
+    } else {
+        crate::i18n::t("Search through Everything (voidtools) when it is running, hard drives included; the built-in index otherwise")
+    };
+    v.push(card(p, L::Telescope, crate::i18n::t("Use an existing Everything install"), Some(everything_note), sw("use-everything", p, s.use_everything, |s, v| s.use_everything = v)));
     if s.name_index {
         v.push(card(
             p,
@@ -3272,12 +3479,14 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("geçiş")
     );
     let dfm_on = crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed);
+    let win_e_on = crate::DEFAULT_WIN_E.load(std::sync::atomic::Ordering::Relaxed);
     let dialogs_on = crate::FILE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed);
     // (only looks: the copy is made when the switch is turned on)
     let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists());
     // while rustyfiles is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page)
-    let archives = dfm_on.then(|| {
+    // (Stephen's patch: archives on their own, whatever the default file manager; see `archive_default_card`)
+    let archives = (false && dfm_on).then(|| {
         card(
             p,
             L::FileArchive,
@@ -3419,8 +3628,11 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::AppWindow,
             t!("Varsayılan dosya yöneticisi olarak ayarla"),
-            Some(t!("Klasörler ve Win+E rustyfiles ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.")),
-            switch("dfm", p, dfm_on, move |window, _| {
+            Some(crate::i18n::t("Folders and drives open in rustyfiles, from the Start menu, shortcuts and other programs, and an Explorer window a program opens itself is closed and opened here; This PC, Home and Control Panel stay in File Explorer. For this user only; undone at any time.")),
+            switch("dfm", p, dfm_on, move |window, cx| {
+                // (Stephen's patch: with it, an Explorer window another program opens itself is closed and opened here; it was a
+                // switch of its own)
+                settings::update(cx, move |s| s.catch_explorer_windows = !dfm_on);
                 let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
                 std::thread::spawn(move || {
                     let classes = rf_win::default_fm::CLASSES;
@@ -3433,15 +3645,28 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 window.refresh();
             }),
         ),
+        // (Stephen's patch: Win+E on its own)
         card(
             p,
-            L::ExternalLink,
-            t!("Başka programların açtığı Explorer pencereleri"),
-            Some(t!("Bir program (örneğin bir indirme yöneticisi) Explorer'ı kendisi açarsa pencere kapanır ve aynı yer rustyfiles'ta açılır. rustyfiles çalışırken geçerlidir.")),
-            sw("catch-explorer", p, s.catch_explorer_windows, |s, v| s.catch_explorer_windows = v),
+            L::Keyboard,
+            crate::i18n::t("Open Win+E in rustyfiles"),
+            Some(crate::i18n::t("Win+E opens a rustyfiles window instead of File Explorer")),
+            switch("dfm-win-e", p, win_e_on, move |window, _| {
+                let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
+                std::thread::spawn(move || {
+                    let classes = rf_win::default_fm::CLASSES;
+                    let r = if win_e_on { rf_win::default_fm::disable_win_e(classes) } else { rf_win::default_fm::enable_win_e(&exe, classes) };
+                    if let Err(e) = r {
+                        log::warn!("Win+E: {e:#}");
+                    }
+                    crate::DEFAULT_WIN_E.store(rf_win::default_fm::win_e_enabled(classes), std::sync::atomic::Ordering::Relaxed);
+                });
+                window.refresh();
+            }),
         ),
     ];
     out.extend(archives);
+    out.push(archive_default_card(p));
     // other apps' Open / Save / folder dialogs show rustyfiles (needs rustyfiles_dialog.dll)
     out.push(card(
         p,
@@ -3663,11 +3888,189 @@ fn download_update_now(cx: &mut App) {
     .detach();
 }
 
-const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
+const REPO_URL: &str = "https://github.com/steeben/Explorer-Neo";
 const SITE_URL: &str = "https://rustyfiles.com";
 const DISCORD_URL: &str = "https://discord.gg/K2banZ36zJ";
-const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
-const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+const ISSUES_URL: &str = "https://github.com/steeben/Explorer-Neo/issues/new";
+const RELEASES_URL: &str = "https://github.com/steeben/Explorer-Neo/releases";
+
+/// Stephen's patch: the Sidebar page: whether it shows, its folder tree, and a switch for each of its sections.
+fn sidebar_page(p: &Palette, s: &Settings, _cx: &mut App) -> Vec<AnyElement> {
+    let mut v = vec![
+        card(p, L::PanelLeft, crate::i18n::t("Show the sidebar"), Some("Ctrl+B"), sw("sbp-open", p, s.sidebar_open, |s, v| s.sidebar_open = v)),
+        card(
+            p,
+            L::FolderTree,
+            t!("Klasör ağacı"),
+            Some(crate::i18n::t("Drives and folders open as a tree under This PC")),
+            sw("sbp-tree", p, s.sidebar_tree, |s, v| s.sidebar_tree = v),
+        ),
+        card(
+            p,
+            L::Crosshair,
+            t!("Açık klasörü izle"),
+            Some(t!("Gezindikçe ağaç, açık klasöre giden dalı açar, klasörü seçili gösterir ve görünür yere kaydırır")),
+            sw("sbp-follow", p, s.sidebar_tree_follow, |s, v| s.sidebar_tree_follow = v),
+        ),
+        card(
+            p,
+            L::HardDrive,
+            t!("Sürücülerin doluluğunu sayıyla göster"),
+            Some(t!("Her sürücünün çubuğunun altında kullanılan ve toplam alan")),
+            sw("sbp-space", p, s.sidebar_drive_space, |s, v| s.sidebar_drive_space = v),
+        ),
+    ];
+    v.push(section(p, crate::i18n::t("Sections (drag the handle to reorder)")));
+    let meta = |key: &str| -> (L, &'static str) {
+        match key {
+            "home" => (L::House, "Home + Cloud"),
+            "pinned" => (L::Pin, "Pinned"),
+            "drives" => (L::HardDrive, "This PC"),
+            "devices" => (L::Smartphone, "Devices"),
+            "libraries" => (L::Library, "Libraries"),
+            "network" => (L::Network, "Network"),
+            "tags" => (L::Tag, "Tags"),
+            _ => (L::Trash, "Recycle Bin"),
+        }
+    };
+    let pp = *p;
+    for (i, key) in crate::settings::sidebar_order(&s.sidebar_order).into_iter().enumerate() {
+        let (icon, name) = meta(key);
+        // (Libraries is its own switch: `show_libraries`; the others are shown unless hidden)
+        let on = if key == "libraries" { s.show_libraries } else { !s.sidebar_hidden.iter().any(|h| h == key) };
+        let toggle = switch(("sbp-sec", i), p, on, move |_, cx| {
+            settings::update(cx, move |s| if key == "libraries" { s.show_libraries = !on } else { show_section(s, key, !on) })
+        });
+        let handle = div()
+            .id(("sbp-handle", i))
+            .px_1()
+            .cursor_grab()
+            .text_color(pp.text_tertiary)
+            .hover(|d| d.text_color(pp.text))
+            .child(Icon::new(L::GripVertical).size(px(16.)))
+            .on_drag(SectionDrag(key), |d: &SectionDrag, _, _, cx| cx.new(|_| d.clone()));
+        let control = h_flex().gap_2().items_center().child(handle).child(toggle).into_any_element();
+        v.push(
+            div()
+                .id(("sbp-row", i))
+                .drag_over::<SectionDrag>(move |st, _, _, _| st.border_t_2().border_color(pp.accent))
+                .on_drop(move |d: &SectionDrag, _, cx| {
+                    let (from, to) = (d.0, key);
+                    settings::update(cx, move |s| {
+                        let mut order: Vec<String> = crate::settings::sidebar_order(&s.sidebar_order).into_iter().map(String::from).collect();
+                        let Some(a) = order.iter().position(|k| k == from) else { return };
+                        let item = order.remove(a);
+                        let b = order.iter().position(|k| k == to).unwrap_or(order.len());
+                        order.insert(b, item);
+                        s.sidebar_order = order;
+                    })
+                })
+                .child(card(p, icon, crate::i18n::t(name), None, control))
+                .into_any_element(),
+        );
+    }
+    // (Stephen's patch) the Gallery under Home
+    let gallery_on = !s.sidebar_hidden.iter().any(|h| h == "gallery");
+    v.push(section(p, crate::i18n::t("Under Home")));
+    v.push(card(
+        p,
+        L::Images,
+        crate::i18n::t("Gallery"),
+        Some(crate::i18n::t("Pictures and videos from the folders of Windows' Gallery, the newest first")),
+        switch("sbp-gallery", p, gallery_on, move |_, cx| settings::update(cx, move |s| show_section(s, "gallery", !gallery_on))),
+    ));
+    // (Stephen's patch) the cloud drives under Home, each shown or not
+    let clouds = crate::places::known_clouds();
+    if !clouds.is_empty() {
+        v.push(section(p, crate::i18n::t("Cloud drives under Home")));
+        for (i, c) in clouds.into_iter().enumerate() {
+            let path = c.path.to_string_lossy().into_owned();
+            let on = !s.hidden_places.iter().any(|h| h.eq_ignore_ascii_case(&path));
+            let desc = path.clone();
+            let toggle = switch(("sbp-cloud", i), p, on, move |_, cx| {
+                let path = path.clone();
+                settings::update(cx, move |s| {
+                    s.hidden_places.retain(|h| !h.eq_ignore_ascii_case(&path));
+                    if on {
+                        s.hidden_places.push(path);
+                    }
+                })
+            });
+            v.push(card(p, L::Cloud, &crate::i18n::td(&c.title), Some(&desc), toggle));
+        }
+    }
+    // (Stephen's patch) Libraries: its six folders, then the Windows libraries and folders the user adds
+    v.push(section(p, crate::i18n::t("Libraries")));
+    v.push(card(
+        p,
+        L::Library,
+        crate::i18n::t("Always shown"),
+        Some(crate::i18n::t("Desktop, Downloads, Documents, Pictures, Music and Videos")),
+        div().into_any_element(),
+    ));
+    let defaults: Vec<std::path::PathBuf> = crate::places::default_library_folders();
+    let same = |a: &std::path::Path, b: &std::path::Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    for (i, l) in crate::places::known_libraries().into_iter().enumerate() {
+        // (a library of one of the six folders would show it twice: Documents, Music, Pictures, Videos)
+        let dup = l.default_save.iter().chain(l.folders.first()).any(|f| defaults.iter().any(|d| same(d, f)));
+        if dup {
+            continue;
+        }
+        let file = l.file.to_string_lossy().into_owned();
+        let on = s.extra_libraries.iter().any(|e| e.eq_ignore_ascii_case(&file));
+        let toggle = switch(("sbp-lib", i), p, on, move |_, cx| {
+            let file = file.clone();
+            settings::update(cx, move |s| {
+                s.extra_libraries.retain(|e| !e.eq_ignore_ascii_case(&file));
+                if !on {
+                    s.extra_libraries.push(file);
+                }
+            })
+        });
+        v.push(card(p, L::Library, &l.name, Some(crate::i18n::t("Windows library")), toggle));
+    }
+    for (i, e) in s.extra_libraries.iter().enumerate() {
+        let path = std::path::PathBuf::from(e);
+        if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("library-ms")) {
+            continue;
+        }
+        let name = rf_core::history::display_name(&path);
+        let e2 = e.clone();
+        let remove = button(("sbp-lib-rm", i), p, crate::i18n::t("Remove"), move |_, cx| {
+            let e = e2.clone();
+            settings::update(cx, move |s| s.extra_libraries.retain(|x| *x != e))
+        });
+        v.push(card(p, L::Folder, &name, Some(e.as_str()), remove));
+    }
+    v.push(link_row(p, "sbp-lib-add", L::FolderPlus, crate::i18n::t("Add a folder to Libraries…"), None, |window, cx| {
+        pick_into(window, cx, crate::i18n::t("Add a folder to Libraries"), PickTarget::LibraryFolder)
+    }));
+    v
+}
+
+/// A section of Settings > Sidebar being dragged by its handle.
+#[derive(Clone)]
+struct SectionDrag(&'static str);
+
+impl Render for SectionDrag {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        div().px_3().py_1().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.accent).text_sm().text_color(p.text).shadow_md().child(self.0)
+    }
+}
+
+/// Stephen's patch: the Developer page: the Glass lab, a window of every glass value with one wash for each part of the window.
+fn developer(p: &Palette, s: &Settings) -> Vec<AnyElement> {
+    let _ = s;
+    let note = crate::i18n::t("Adjust the Acrylic or Glass backdrop live: how much each part of the window covers it, and how dark it is. Copy or save the values from there.");
+    vec![card(
+        p,
+        L::Sparkles,
+        crate::i18n::t("Backdrop lab"),
+        Some(note),
+        button("glass-lab", p, crate::i18n::t("Open"), |_, cx| crate::glass_lab::open(cx)),
+    )]
+}
 
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version_full();
@@ -3678,11 +4081,48 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         card(
             p,
             L::FolderOpen,
-            "rustyfiles",
+            crate::i18n::BRAND,
             Some(&version),
             button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("rustyfiles {ver}")))),
         ),
         update_card(p, &s),
+        // (Stephen's patch) every setting back to how a new install has it, after asking
+        card(
+            p,
+            L::RotateCcw,
+            crate::i18n::t("Reset settings"),
+            Some(crate::i18n::t("Every setting goes back to its default. The window's size and place and the open tabs stay.")),
+            button("reset-settings", p, crate::i18n::t("Reset"), |window, cx| {
+                crate::prompt::show(
+                    crate::i18n::t("Reset all settings?"),
+                    Some(crate::i18n::t("Every setting goes back to how a new install has it. This cannot be undone.").to_string()),
+                    None,
+                    vec![
+                        crate::prompt::Button::new(crate::i18n::t("Reset"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                            settings::update(cx, |s| {
+                                let (window, tabs, active) = (s.window, s.session_tabs.clone(), s.session_active);
+                                *s = Settings::default();
+                                s.window = window;
+                                s.session_tabs = tabs;
+                                s.session_active = active;
+                            });
+                            Ok(())
+                        }),
+                        crate::prompt::Button::cancel(),
+                    ],
+                    window,
+                    cx,
+                )
+            }),
+        ),
+        // (Stephen's patch)
+        card(
+            p,
+            L::Code,
+            crate::i18n::t("Developer options"),
+            Some(crate::i18n::t("Shows the Developer page under About, with the Glass lab")),
+            sw("dev-options", p, s.developer_options, |s, v| s.developer_options = v),
+        ),
         card(
             p,
             L::Download,
@@ -3783,6 +4223,8 @@ enum PickTarget {
     Import,
     Terminal,
     TextEditor,
+    /// A folder for the sidebar's Libraries (Stephen's patch).
+    LibraryFolder,
 }
 
 /// Runs a Windows file dialog on the shell thread and applies the result.
@@ -3804,6 +4246,7 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
         PickTarget::Import => 3,
         PickTarget::Terminal => 4,
         PickTarget::TextEditor => 5,
+        PickTarget::LibraryFolder => 6,
     };
     rf_win::sta::run(move |owner| {
         use rf_win::dialogs::{Pick, pick};
@@ -3813,6 +4256,7 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
         let r = match kind {
             0 => pick(owner, &title, Pick::File { filters: &f(&images) }),
             1 | 4 | 5 => pick(owner, &title, Pick::File { filters: &f(&exe) }),
+            6 => pick(owner, &title, Pick::Folder),
             2 => pick(owner, &title, Pick::Save { filters: &f(&toml), default_name: "rustyfiles-ayarlar.toml" }),
             _ => pick(owner, &title, Pick::File { filters: &f(&toml) }),
         };
@@ -3825,6 +4269,12 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
             1 => settings::update(cx, |s| s.ide_path = path.display().to_string()),
             4 => settings::update(cx, |s| s.terminal_path = path.display().to_string()),
             5 => settings::update(cx, |s| s.text_editor_path = path.display().to_string()),
+            6 => settings::update(cx, |s| {
+                let p = path.display().to_string();
+                if !s.extra_libraries.iter().any(|e| e.eq_ignore_ascii_case(&p)) {
+                    s.extra_libraries.push(p);
+                }
+            }),
             2 => {
                 let s = cx.global::<Settings>().clone();
                 std::thread::spawn(move || {
@@ -3853,6 +4303,35 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
 }
 
 /// "Local drives' file names are kept in an index … · C:\ 2.1 million entries, 84 MB · E:\ indexing…"
+/// Stephen's patch: one button makes rustyfiles the app for zip, 7z and rar files, with its own archive picture. It registers it, then
+/// opens Windows' Default apps page at rustyfiles, where Windows' own "Set default" makes the choice: Windows lets no program make it
+/// by itself (the choice is signed, and guarded by a driver).
+fn archive_default_card(p: &Palette) -> AnyElement {
+    let on = rf_win::default_fm::archives_registered(rf_win::default_fm::CLASSES);
+    card(
+        p,
+        L::FileArchive,
+        crate::i18n::t("Open zip, 7z and rar files with rustyfiles"),
+        Some(crate::i18n::t(
+            "Registers rustyfiles and its archive icon for these types, then opens Windows' Default apps page at rustyfiles: there, Set default (or each type) finishes it",
+        )),
+        button("archive-default", p, crate::i18n::t(if on { "Open Default apps" } else { "Make default" }), |_, _| {
+            std::thread::spawn(|| {
+                let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
+                let icon = crate::archive_icon::ensure(true).map(|p| p.display().to_string());
+                if let Err(e) = rf_win::default_fm::register_archives(&exe, icon.as_deref(), rf_win::default_fm::CLASSES) {
+                    log::warn!("archives: {e:#}");
+                }
+                rf_win::shell::notify_assoc_changed();
+                let page = format!("ms-settings:defaultapps?registeredAppUser={}", rf_win::default_fm::APP_NAME);
+                if let Err(e) = rf_win::shell::open(std::path::Path::new(&page)) {
+                    log::warn!("default apps page: {e:#}");
+                }
+            });
+        }),
+    )
+}
+
 fn name_index_status() -> String {
     let mut s = t!("Yerel sürücülerdeki dosya adları bir dizinde tutulur: alt klasörlerde arama milisaniyeler sürer. Dizin arka planda hazırlanır ve güncel tutulur.").to_string();
     let parts: Vec<String> = rf_win::indexer::status()

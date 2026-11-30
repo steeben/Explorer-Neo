@@ -291,9 +291,14 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
     // (bounded: a folder on a place that has to wake up first, a WSL distribution, must not hold the dialog's window back)
     // the folder the user pinned for this app comes first, then the one the app asks for
     let kept = cx.try_global::<crate::settings::Settings>().and_then(|s| s.dialog_folders.get(&app_key(&req)).cloned());
+    // (Stephen's patch, as Windows' own dialog: the folder the app insists on, else the last one used in this app's dialogs, else the
+    // app's default, else Downloads; it opened on Home)
     let start = kept
         .into_iter()
         .chain(req.folder.clone())
+        .chain(last_folder(&app_key(&req)))
+        .chain(req.default_folder.clone())
+        .chain(dirs::download_dir().map(|d| d.to_string_lossy().into_owned()))
         .map(PathBuf::from)
         .find(|p| crate::is_dir_bounded(p.clone(), std::time::Duration::from_secs(2)) != Some(false))
         .map(Location::Path)
@@ -537,8 +542,38 @@ fn sync_name(ws: &Workspace, s: &PickSession, window: &mut Window, cx: &mut App)
     s.name.update(cx, |st, cx| st.set_value(text, window, cx));
 }
 
+/// Where the last folder used in each app's dialogs is kept (Stephen's patch): a small file in the config folder.
+fn last_folders_path() -> Option<PathBuf> {
+    crate::settings::app_dir().map(|d| d.join("dialog-last-folders.json"))
+}
+
+fn last_folders() -> std::collections::BTreeMap<String, String> {
+    last_folders_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// The folder the last dialog of this app was answered in.
+fn last_folder(app: &str) -> Option<String> {
+    last_folders().get(app).cloned()
+}
+
+/// Keeps the folder a dialog of `app` was answered in: the picked item's folder (the item itself when a folder was picked).
+fn remember_folder(app: &str, picked: &std::path::Path, folder_mode: bool) {
+    let dir = if folder_mode || picked.is_dir() { picked.to_path_buf() } else { picked.parent().map(std::path::Path::to_path_buf).unwrap_or_default() };
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let mut all = last_folders();
+    all.insert(app.to_string(), dir.display().to_string());
+    if let (Some(path), Ok(text)) = (last_folders_path(), serde_json::to_string_pretty(&all)) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
 fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window) {
     if let Some(s) = ws.picker() {
+        if let Some(first) = paths.first() {
+            remember_folder(&app_key(&s.req), first, s.req.mode == Mode::Folder);
+        }
         s.answer(Response { ok: true, paths: paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(), filter_index: s.filter_ix.get(), windows: false });
     }
     Workspace::release_preview_host(window);

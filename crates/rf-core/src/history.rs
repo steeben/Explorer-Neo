@@ -258,6 +258,10 @@ impl History {
         }
         self.forward.clear();
     }
+    /// Puts `to` in the place of the current entry (Stephen's patch: a search that is typed into stays one entry of the history).
+    pub fn replace(&mut self, to: Location) {
+        self.current = to.cleaned();
+    }
     pub fn can_back(&self) -> bool {
         !self.back.is_empty()
     }

@@ -937,7 +937,7 @@ impl Render for EditorView {
                     .child(header)
                     .child(div().id("ed-scroll").flex_1().min_h_0().overflow_y_scroll().child(form))
                     .child(footer)
-                    .with_animation("organizer-editor-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mt(px(10. * (1. - t)))),
+                    .with_animation("organizer-editor-in", crate::motion::enter(crate::motion::LARGE), |el, t| el.opacity(t).mt(px(10. * (1. - t)))),
             )
     }
 }

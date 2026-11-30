@@ -1369,7 +1369,7 @@ pub const EN: &[(&str, &str)] = &[
     ("ISO okunamadı", "Couldn't read the ISO"),
     ("UDF okunamadı", "Couldn't read the UDF file system"),
     ("Her birini kendi klasörüne çıkar", "Extract each to its own folder"),
-    ("Akıllı çıkar", "Extract smartly"),
+    ("Akıllı çıkar", "Smart Extract"),
     ("Şuraya çıkar…", "Extract to…"),
     ("Çıkardıktan sonra klasörü aç", "Open the folder after extracting"),
     ("Bir arşiv yeni bir klasöre çıkarılınca o klasör yeni sekmede açılır", "When an archive is extracted into a new folder, that folder opens in a new tab"),
@@ -2260,4 +2260,10 @@ pub const EN: &[(&str, &str)] = &[
     ("Dock'taki simgeler sürüklenince yer değiştirmez; yanlışlıkla bozulmaz.", "Dragging the dock's icons does not move them, so their order is not changed by accident."),
     ("Yeni sürüm var:", "New version available:"),
     ("Simgeler büyürken ve sürüklenip bırakılınca yerine kayarken hedefini biraz geçip geri gelir, yay gibi.", "As the icons grow, and as a dragged icon slides into its place, they go a little past where they are going and spring back."),
+    // Stephen's patch: the main dock's display (English source texts)
+    ("Main dock display", "Main dock display"),
+    ("The display whose dock holds the tray icons, the network and volume buttons, the notifications and the weather. The other displays get the smaller dock (with \"Show the dock on every display\" on). Windows' own main display does not change.", "The display whose dock holds the tray icons, the network and volume buttons, the notifications and the weather. The other displays get the smaller dock (with \"Show the dock on every display\" on). Windows' own main display does not change."),
+    ("Windows' main display", "Windows' main display"),
+    ("The leftmost display", "The leftmost display"),
+    ("The rightmost display", "The rightmost display"),
 ];

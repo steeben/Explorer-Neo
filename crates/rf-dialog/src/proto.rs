@@ -46,6 +46,10 @@ pub struct Request {
     /// send it.)
     #[serde(default)]
     pub folder_label: String,
+    /// Stephen's patch: the folder the app named as its default (`SetDefaultFolder`), apart from the one it insists on (`folder`,
+    /// `SetFolder`): as Windows does, the last folder used in this app's dialogs comes before the default, never before `folder`.
+    #[serde(default)]
+    pub default_folder: Option<String>,
 }
 
 /// Whether an app that showed an Open dialog also takes a folder from it, from what its OK button says for each kind of selection.

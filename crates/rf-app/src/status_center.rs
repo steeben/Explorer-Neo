@@ -1191,7 +1191,23 @@ fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: Extract
     ask_then_extract(cx, rest, to);
 }
 
+/// Stephen's patch: Smart Extract: the archive is extracted the smart way next to itself and then goes to the Recycle Bin, so that the
+/// folder stands where the archive was. `after` hears where the content is (the new folder, or the archive's own folder for loose
+/// files) once it is there and before the archive goes: the window that was inside the archive goes there.
+pub fn smart_extract(cx: &mut App, archives: Vec<std::path::PathBuf>, after: Option<Box<dyn FnOnce(std::path::PathBuf, &mut App)>>) {
+    if let (Some(after), Some(first)) = (after, archives.first()) {
+        SMART_AFTER.with(|m| m.borrow_mut().insert(first.clone(), after));
+    }
+    extract_to(cx, archives, ExtractTo::Smart);
+}
+
+thread_local! {
+    static SMART_AFTER: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, Box<dyn FnOnce(std::path::PathBuf, &mut App)>>> = std::cell::RefCell::new(Default::default());
+}
+
 fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
+    let smart_delete = matches!(to, ExtractTo::Smart);
+    let archive_file = archive.clone();
     let title = match &to {
         ExtractTo::Into(d) | ExtractTo::SmartInto(d) => format!("{} {} → {}", t!("Çıkarılıyor:"), short(&archive), short(d)),
         _ => format!("{} {}", t!("Çıkarılıyor:"), short(&archive)),
@@ -1243,6 +1259,23 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     };
     let done: OnDone = Box::new(move |ok, cx| {
         let dir = made.lock().take();
+        // (Stephen's patch) Smart Extract: whoever waits is told where the content is, then the archive goes to the Recycle Bin
+        if smart_delete {
+            let after = SMART_AFTER.with(|m| m.borrow_mut().remove(&archive_file));
+            if ok {
+                let waited = after.is_some();
+                if let Some(after) = after {
+                    let at = dir.clone().filter(|d| d.is_dir()).or_else(|| archive_file.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+                    after(at, cx);
+                }
+                if archive_file.is_file() {
+                    delete_ex(cx, vec![archive_file.clone()], false, true);
+                }
+                if waited {
+                    return;
+                }
+            }
+        }
         if let (true, Some(dir), true) = (ok, dir, cx.global::<crate::settings::Settings>().open_after_extract) {
             if dir.is_dir() {
                 crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx);
@@ -2091,6 +2124,23 @@ pub fn sync_popup(ops: &Entity<Ops>, cx: &mut App) {
         (false, Some(h)) => {
             gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
             cx.set_global(ScPopup(None));
+            // (Stephen's patch: its content fades out first, then the window goes)
+            if crate::motion::enabled()
+                && let Some(view) = h.downcast::<ScView>()
+                && view
+                    .update(cx, |v, _, cx| {
+                        v.leaving = Some(Instant::now());
+                        crate::motion::drive(&mut v.ticker, crate::motion::EXIT, cx);
+                    })
+                    .is_ok()
+            {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(crate::motion::EXIT + std::time::Duration::from_millis(20)).await;
+                    let _ = cx.update(|cx| h.update(cx, |_, w, _| w.remove_window()));
+                })
+                .detach();
+                return;
+            }
             let _ = h.update(cx, |_, w, _| w.remove_window());
         }
         (false, None) if in_window => ops.update(cx, |o, _| o.in_window = false),
@@ -2111,6 +2161,8 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
         Some((_, bg, opaque)) => (opaque, if bg == WindowBackgroundAppearance::Transparent { crate::theme::window_material(WindowBackgroundAppearance::Blurred) } else { bg }),
         None => (explorer_style, if explorer_style { WindowBackgroundAppearance::Opaque } else { crate::theme::window_material(WindowBackgroundAppearance::Blurred) }),
     };
+    // (Stephen's patch: with the main windows on the custom Acrylic, the Status Center is on Acrylic too, with the same washes)
+    let (explorer_style, backdrop) = if crate::theme::popups_follow_acrylic() { (false, crate::theme::popup_material(false)) } else { (explorer_style, backdrop) };
     let top = theme::titlebar_h() + px(theme::address_row_h(false) - 4.);
     let x = origin.x + width - px(8. + FLYOUT_W);
     let bounds = Bounds::new(point(x, origin.y + top), size(px(FLYOUT_W), px(120.)));
@@ -2124,7 +2176,9 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: backdrop,
+        // (Stephen's patch: an opaque panel is the rounded card itself; the window around it is see-through, as the menus' are,
+        // or its square corners showed lighter outside the card's round ones)
+        window_background: if backdrop == WindowBackgroundAppearance::Opaque { WindowBackgroundAppearance::Transparent } else { backdrop },
         ..Default::default()
     };
     let ops = ops.clone();
@@ -2134,6 +2188,10 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
             if let RawWindowHandle::Win32(h) = h.as_raw() {
                 rf_win::window::set_dark_mode(h.hwnd.get(), dark);
                 crate::glass::keep_out_of_capture(h.hwnd.get());
+                // (Stephen's patch: the main window's corners, not the small ones of a menu)
+                if !explorer_style {
+                    rf_win::window::set_round_corners(h.hwnd.get());
+                }
             }
         }
         cx.new(|cx| ScView::new(ops, explorer_style, w, cx))
@@ -2153,6 +2211,10 @@ struct ScView {
     explorer_style: bool,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
+    /// Stephen's patch: when it opened and when it began to close (`crate::motion`), and the task that draws it meanwhile.
+    born: Instant,
+    leaving: Option<Instant>,
+    ticker: Option<Task<()>>,
 }
 
 impl ScView {
@@ -2178,7 +2240,9 @@ impl ScView {
         ];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self { ops, explorer_style, focus, _subs: subs }
+        let mut ticker = None;
+        crate::motion::drive(&mut ticker, crate::motion::FAST, cx);
+        Self { ops, explorer_style, focus, _subs: subs, born: Instant::now(), leaving: None, ticker }
     }
 }
 
@@ -2193,6 +2257,7 @@ impl Render for ScView {
             // (the Acrylic window is the surface; a Windows without it gets the plain fill)
             .when(self.explorer_style, |d| d.rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
             .when(!self.explorer_style, |d| d.when_some(crate::theme::popup_fill(&p), |d, f| d.bg(f)))
+            .map(|d| if !self.explorer_style && crate::theme::popups_follow_acrylic() { crate::theme::with_acrylic_layers(&p, d) } else { d })
             .track_focus(&self.focus)
             .text_color(p.text)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
@@ -2204,6 +2269,12 @@ impl Render for ScView {
                 div()
                     .relative()
                     .w_full()
+                    .map(|d| {
+                        // (Stephen's patch) in: a fade and a few pixels of drop over Fluent's 167 ms; out: a fade over 110 ms
+                        let t = crate::motion::progress(self.born, crate::motion::FAST, crate::motion::ease_enter);
+                        let out = self.leaving.map_or(0., |since| crate::motion::progress(since, crate::motion::EXIT, |x| x));
+                        d.opacity(t * (1. - out)).top(px(-crate::motion::DROP * (1. - t)))
+                    })
                     .child(panel)
                     // measure the content; the window follows its height
                     .child(
@@ -2330,14 +2401,18 @@ fn update_row(p: &Palette) -> Option<AnyElement> {
 }
 
 /// The version whose "update ready" toast was closed (it doesn't come back for that version).
-static TOAST_CLOSED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// (Stephen's patch: and when, for its quick fade out, `crate::motion::EXIT`.)
+static TOAST_CLOSED: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
 
 /// A small card at the bottom of the window once an update is downloaded: the version, Restart
 /// and Later. Slides in once; "Later" (or restarting) hides it for that version.
 pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
     let crate::installer::State::Ready(v) = crate::installer::state() else { return None };
     // file dialogs of other apps don't get it
-    if picker || TOAST_CLOSED.lock().unwrap().as_deref() == Some(v.as_str()) {
+    let closed = TOAST_CLOSED.lock().unwrap().as_ref().filter(|(ver, _)| *ver == v).map(|(_, at)| *at);
+    // (closed: it fades out for a moment, as a picture that takes no click, then it is gone)
+    let leaving = closed.is_some_and(|at| at.elapsed() < crate::motion::EXIT && crate::motion::enabled());
+    if picker || (closed.is_some() && !leaving) {
         return None;
     }
     let ver = v.clone();
@@ -2371,7 +2446,7 @@ pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
                     .border_color(edge)
                     .when(important, |d| d.border_2())
                     .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(!leaving, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
                     .child(Icon::new(sign).size(px(16.)).text_color(edge))
                     .child(
                         v_flex()
@@ -2392,8 +2467,10 @@ pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.9))
                             .child(t!("Yeniden başlat"))
-                            .on_click(|_, _, _| {
-                                std::thread::spawn(crate::installer::restart_to_update);
+                            .on_click(move |_, _, _| {
+                                if !leaving {
+                                    std::thread::spawn(crate::installer::restart_to_update);
+                                }
                             }),
                     )
                     .child(
@@ -2408,13 +2485,18 @@ pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
                             .hover(|s| s.bg(p.hover))
                             .child(t!("Sonra"))
                             .on_click(move |_, window, _| {
-                                *TOAST_CLOSED.lock().unwrap() = Some(ver.clone());
+                                if !leaving {
+                                    *TOAST_CLOSED.lock().unwrap() = Some((ver.clone(), std::time::Instant::now()));
+                                }
                                 window.refresh();
                             }),
                     )
-                    .with_animation(("update-toast-in", v.len()), Animation::new(std::time::Duration::from_millis(260)).with_easing(ease_out_quint()), |el, t| {
-                        el.opacity(t).mb(px(-12. * (1. - t)))
-                    }),
+                    .with_animation(
+                        // (another animation once it is closed: the fade out, linear, on opacity alone)
+                        (if leaving { "update-toast-out" } else { "update-toast-in" }, v.len()),
+                        if leaving { Animation::new(crate::motion::EXIT) } else { crate::motion::enter(crate::motion::LARGE) },
+                        move |el, t| if leaving { el.opacity(1. - t) } else { el.opacity(t).mb(px(-12. * (1. - t))) },
+                    ),
             )
             .into_any_element(),
     )

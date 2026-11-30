@@ -37,6 +37,8 @@ const PACKAGES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Wind
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declared {
     pub clsid: GUID,
+    /// The package family that declares it (Stephen's patch: the app Windows' "Context menu" settings list it under).
+    pub family: String,
     /// The manifest's `ItemType` values: `*` (every file), `.txt`, `Directory`, `Directory\Background`, `Drive`, ...
     pub types: Vec<String>,
 }
@@ -96,7 +98,7 @@ pub fn parse_manifest(xml: &str) -> Vec<Declared> {
                 match out.iter_mut().find(|d| d.clsid == clsid) {
                     Some(d) if !d.types.contains(&t) => d.types.push(t),
                     Some(_) => {}
-                    None => out.push(Declared { clsid, types: vec![t] }),
+                    None => out.push(Declared { clsid, family: String::new(), types: vec![t] }),
                 }
             }
             _ => {}
@@ -177,17 +179,196 @@ fn read_packages() -> Vec<Declared> {
     let mut out: Vec<Declared> = Vec::new();
     for full in newest_of_each(names.collect()) {
         let Ok(root) = key.open(&full).and_then(|k| k.get_string("PackageRootFolder")) else { continue };
-        let Ok(xml) = std::fs::read_to_string(Path::new(&root).join("AppxManifest.xml")) else { continue };
+        let Some(xml) = read_manifest(&root, &full) else { continue };
         if !xml.contains("windows.fileExplorerContextMenus") {
             continue;
         }
-        for d in parse_manifest(&xml) {
+        let family = family_and_version(&full).map(|(f, _)| f).unwrap_or_default();
+        for mut d in parse_manifest(&xml) {
             if !out.iter().any(|o| o.clsid == d.clsid) {
+                d.family = family.clone();
                 out.push(d);
             }
         }
     }
     out
+}
+
+// ------------------------------------------------------------------ the apps (Stephen's patch)
+
+/// An app that adds commands to the menu, as Windows' Settings > Personalization > Context menu lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct App {
+    pub family: String,
+    pub name: String,
+    /// The app's small logo (a PNG of its package), when one is found.
+    pub logo: Option<PathBuf>,
+}
+
+/// The apps of this account that add commands to the right-click menu, by name.
+pub fn apps() -> Vec<App> {
+    let Ok(key) = windows_registry::CURRENT_USER.open(PACKAGES) else { return Vec::new() };
+    let Ok(names) = key.keys() else { return Vec::new() };
+    let mut out: Vec<App> = Vec::new();
+    for full in newest_of_each(names.collect()) {
+        let Ok(pkg) = key.open(&full) else { continue };
+        let Ok(root) = pkg.get_string("PackageRootFolder") else { continue };
+        let Some(xml) = read_manifest(&root, &full) else { continue };
+        // (a logo can be in the package's folder, in a sparse package's own folder, or in one of its resource packages)
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(d) = manifest_dir(&root, &full) {
+            roots.push(PathBuf::from(d));
+        }
+        roots.push(PathBuf::from(&root));
+        roots.extend(resource_packs(&full));
+        if !xml.contains("windows.fileExplorerContextMenus") || parse_manifest(&xml).is_empty() {
+            continue;
+        }
+        let family = family_and_version(&full).map(|(f, _)| f).unwrap_or_default();
+        // (the app's own name, as Start shows it, before the package's)
+        let raw_app = app_display_name(&xml).unwrap_or_default();
+        let raw = pkg.get_string("DisplayName").unwrap_or_default();
+        let name = resolve_name(&raw_app, &full)
+            .or_else(|| resolve_name(&raw, &full))
+            .unwrap_or_else(|| family.split('_').next().unwrap_or(&family).to_string());
+        let logo = manifest_logo(&xml).and_then(|l| roots.iter().find_map(|r| find_logo(r, &l)));
+        if !out.iter().any(|a| a.family == family) {
+            out.push(App { family, name, logo });
+        }
+    }
+    out.sort_by_key(|a| a.name.to_lowercase());
+    out
+}
+
+/// A package's resource packages in WindowsApps (`Name_1.2.3.4_neutral_split.scale-100_publisher`): where its pictures are when its
+/// own folder has none.
+fn resource_packs(full: &str) -> Vec<PathBuf> {
+    let parts: Vec<&str> = full.split('_').collect();
+    if parts.len() != 5 {
+        return Vec::new();
+    }
+    let Ok(pf) = std::env::var("ProgramW6432").or_else(|_| std::env::var("ProgramFiles")) else { return Vec::new() };
+    let apps = Path::new(&pf).join("WindowsApps");
+    let prefix = format!("{}_{}_", parts[0], parts[1]).to_lowercase();
+    let mut out: Vec<PathBuf> = std::fs::read_dir(&apps)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().is_some_and(|n| {
+                    let n = n.to_string_lossy().to_lowercase();
+                    n.starts_with(&prefix) && n.contains("split.scale")
+                }))
+                .collect()
+        })
+        .unwrap_or_default();
+    // (the 100 % pack first)
+    out.sort_by_key(|p| !p.to_string_lossy().to_lowercase().contains("scale-100"));
+    out
+}
+
+/// The folder that holds a package's manifest: its root, or for a sparse package (PowerToys, OneDrive) its folder in WindowsApps.
+fn manifest_dir(root: &str, full: &str) -> Option<String> {
+    if Path::new(root).join("AppxManifest.xml").is_file() {
+        return Some(root.to_string());
+    }
+    let pf = std::env::var("ProgramW6432").or_else(|_| std::env::var("ProgramFiles")).ok()?;
+    let d = Path::new(&pf).join("WindowsApps").join(full);
+    d.join("AppxManifest.xml").is_file().then(|| d.to_string_lossy().into_owned())
+}
+
+fn read_manifest(root: &str, full: &str) -> Option<String> {
+    std::fs::read_to_string(Path::new(&manifest_dir(root, full)?).join("AppxManifest.xml")).ok()
+}
+
+/// The `VisualElements` tag of the app whose extension adds the menu commands (a package may have several apps: Quick Share's menu
+/// commands are its "Context menu" app's), else of the first app.
+fn menu_app_visuals(xml: &str) -> Option<String> {
+    let ext = xml.find("windows.fileExplorerContextMenus").unwrap_or(0);
+    let app_start = xml[..ext].rfind("<Application ").or_else(|| xml.find("<Application "))?;
+    let rest = &xml[app_start..];
+    let i = rest.find("VisualElements")?;
+    let rest = &rest[i..];
+    let end = rest.find('>')?;
+    Some(format!(" {}", &rest[..end]))
+}
+
+/// That app's `DisplayName`.
+fn app_display_name(xml: &str) -> Option<String> {
+    attr(&menu_app_visuals(xml)?, "DisplayName").map(str::to_string)
+}
+
+/// A display name, which may be an indirect "ms-resource:..." or "@{package?ms-resource://...}" string.
+fn resolve_name(raw: &str, full: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::SHLoadIndirectString;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.starts_with('@') && !raw.starts_with("ms-resource:") {
+        return Some(raw.to_string());
+    }
+    let load = |reference: &str| -> Option<String> {
+        let from = crate::wide::wide(reference);
+        let mut buf = [0u16; 260];
+        unsafe { SHLoadIndirectString(PCWSTR(from.as_ptr()), &mut buf, None).ok()? };
+        Some(crate::wide::from_wide(&buf)).filter(|s| !s.is_empty() && !s.starts_with("ms-resource"))
+    };
+    if raw.starts_with('@') {
+        return load(raw);
+    }
+    // "ms-resource:AppName" or "ms-resource:Resources/AppName" or a full "ms-resource://Name/..."
+    let key = raw.trim_start_matches("ms-resource:");
+    let name = full.split('_').next().unwrap_or(full);
+    let mut tries = vec![format!("@{{{full}?{raw}}}")];
+    if !key.starts_with("//") {
+        let key = key.trim_start_matches('/');
+        if !key.contains('/') {
+            tries.push(format!("@{{{full}?ms-resource://{name}/Resources/{key}}}"));
+        }
+        tries.push(format!("@{{{full}?ms-resource://{name}/{key}}}"));
+        tries.push(format!("@{{{full}?ms-resource://{name}/Resources/{key}}}"));
+        // ("Clipchamp/AppName": a resource file of its own, "Clipchamp.resw")
+        if let Some((file, k)) = key.split_once('/') {
+            tries.push(format!("@{{{full}?ms-resource://{name}/{file}/{k}}}"));
+        }
+    }
+    tries.iter().find_map(|t| load(t))
+}
+
+/// The logo of the app that adds the menu commands (its `Square44x44Logo`), else the package's `<Logo>`.
+fn manifest_logo(xml: &str) -> Option<String> {
+    if let Some(l) = menu_app_visuals(xml).and_then(|v| attr(&v, "Square44x44Logo").map(str::to_string)) {
+        return Some(l);
+    }
+    let i = xml.find("<Logo>")?;
+    let rest = &xml[i + 6..];
+    rest.find("</Logo>").map(|e| rest[..e].trim().to_string())
+}
+
+/// The logo's file: packages keep it with a scale or size in its name (`Square44x44Logo.targetsize-24.png`).
+fn find_logo(root: &Path, logo: &str) -> Option<PathBuf> {
+    let p = root.join(logo.replace('/', "\\"));
+    if p.is_file() {
+        return Some(p);
+    }
+    let dir = p.parent()?;
+    let stem = p.file_stem()?.to_string_lossy().to_lowercase();
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|f| {
+            let n = f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            n.starts_with(&format!("{stem}.")) && n.ends_with(".png") && !n.contains("contrast")
+        })
+        .collect();
+    // (the small sizes first: what a 20 px row wants)
+    let rank = |f: &PathBuf| {
+        let n = f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if n.contains("targetsize-24") && !n.contains("altform") { 0 } else if n.contains("targetsize-32") && !n.contains("altform") { 1 } else if n.contains("scale-100") { 2 } else if n.contains("targetsize") { 3 } else { 4 }
+    };
+    found.sort_by_key(rank);
+    found.into_iter().next()
 }
 
 // ------------------------------------------------------------------ the commands (shell STA)
@@ -200,9 +381,13 @@ pub struct Shown {
     pub title: String,
     /// The icon's place as the command gives it (`C:\...\app.exe,-101`), when it gives a file.
     pub icon: Option<PathBuf>,
+    /// The icon's number in that file, when the command gives one (`app.dll,-103`: Stephen's patch, Custom Context Menu's icons).
+    pub icon_index: Option<i32>,
     pub enabled: bool,
     /// The commands under it (a submenu).
     pub sub: Vec<Shown>,
+    /// The package family of the app it belongs to (Stephen's patch).
+    pub family: String,
 }
 
 thread_local! {
@@ -266,7 +451,9 @@ fn shown(cmd: &IExplorerCommand, array: &IShellItemArray, keep: &mut Vec<IExplor
         return None;
     }
     let title = take_string(unsafe { cmd.GetTitle(array) }.ok()?)?;
-    let icon = unsafe { cmd.GetIcon(array) }.ok().and_then(take_string).and_then(|s| icon_file(&s));
+    let icon_text = unsafe { cmd.GetIcon(array) }.ok().and_then(take_string);
+    let icon = icon_text.as_deref().and_then(icon_file);
+    let icon_index = icon_text.as_deref().and_then(|s| s.rsplit_once(',')).and_then(|(_, i)| i.trim().parse::<i32>().ok());
     let mut sub = Vec::new();
     if flags & ECF_HASSUBCOMMANDS != 0 && depth < 2 && let Ok(e) = unsafe { cmd.EnumSubCommands() } {
         loop {
@@ -284,7 +471,7 @@ fn shown(cmd: &IExplorerCommand, array: &IShellItemArray, keep: &mut Vec<IExplor
         }
     }
     keep.push(cmd.clone());
-    Some(Shown { id: keep.len() - 1, title, icon, enabled: state & ECS_DISABLED == 0, sub })
+    Some(Shown { id: keep.len() - 1, title, icon, icon_index, enabled: state & ECS_DISABLED == 0, sub, family: String::new() })
 }
 
 /// Windows Terminal's "Open in Terminal" (its release, Preview and Canary builds): the menu has its own, which opens the terminal
@@ -319,18 +506,21 @@ fn parse_clsid(name: &str) -> Option<GUID> {
 /// The packaged apps' commands for `items` (the folder itself with `background`), as the menu shows them. On the shell STA.
 pub fn for_items(items: &[PathBuf], background: bool) -> Vec<Shown> {
     let blocked = blocked();
-    let wanted: Vec<GUID> = declared()
+    let wanted: Vec<(GUID, String)> = declared()
         .into_iter()
         .filter(|d| applies(&d.types, items, background) && !is_terminal_here(&d.clsid) && !blocked.contains(&d.clsid))
-        .map(|d| d.clsid)
+        .map(|d| (d.clsid, d.family))
         .collect();
     let mut keep = Vec::new();
     let mut out = Vec::new();
     if !wanted.is_empty() && let Ok(array) = item_array(items) {
-        for clsid in wanted {
+        for (clsid, family) in wanted {
             let made: windows::core::Result<IExplorerCommand> = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER) };
             match made {
-                Ok(cmd) => out.extend(shown(&cmd, &array, &mut keep, 0)),
+                Ok(cmd) => out.extend(shown(&cmd, &array, &mut keep, 0).map(|mut s| {
+                    s.family = family.clone();
+                    s
+                })),
                 Err(e) => log::debug!("packaged menu command {clsid:?}: {e}"),
             }
         }

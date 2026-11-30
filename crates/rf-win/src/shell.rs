@@ -353,3 +353,9 @@ mod recent_tests {
         assert!(there, "no shortcut in the recent items after {:?}", t.elapsed());
     }
 }
+
+/// Tells Windows that file associations changed, so that Explorer and the desktop draw the new icons (Stephen's patch).
+pub fn notify_assoc_changed() {
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}

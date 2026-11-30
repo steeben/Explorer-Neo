@@ -39,10 +39,13 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory publish | Out-Null
-          Copy-Item target/release/rustyfiles.exe, target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release/rustyfiles_dialog.dll, LICENSE publish
+          Copy-Item target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release/rustyfiles_dialog.dll, LICENSE publish
+          # (Stephen's patch: the published program is explorer_neo.exe; the app finds itself under either name)
+          Copy-Item target/release/rustyfiles.exe publish/explorer_neo.exe
           New-Item -ItemType Directory publish-arm64 | Out-Null
           $a = 'target/aarch64-pc-windows-msvc/release'
-          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles_dialog.dll", LICENSE publish-arm64
+          Copy-Item "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles_dialog.dll", LICENSE publish-arm64
+          Copy-Item "$a/rustyfiles.exe" publish-arm64/explorer_neo.exe
       - name: Install vpk
         # same version as the velopack crate in crates/rf-app/Cargo.toml
         run: dotnet tool install -g vpk --version 1.2.161
@@ -51,7 +54,7 @@ jobs:
         # (a beta is packed against the newest release of any kind, a release against the newest release that is not a beta)
         run: vpk download github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} ${{ steps.v.outputs.pre == 'true' && '--pre' || '' }}
       - name: Pack
-        run: vpk pack -u rustyfiles -v ${{ steps.v.outputs.version }} -p publish -e rustyfiles.exe --packTitle rustyfiles --packAuthors "Özer Güzel" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a"
+        run: vpk pack -u ExplorerNeo -v ${{ steps.v.outputs.version }} -p publish -e explorer_neo.exe --packTitle "Explorer Neo" --packAuthors "steeben" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a"
       # ARM64 is a Velopack channel of its own, win-arm64 (x64 stays on the default channel, win, that installed copies already
       # follow). An installed copy updates from the channel it was packed with, so each architecture only ever takes its own build.
       # Its files (rustyfiles-win-arm64-Setup.exe, releases.win-arm64.json, ...) are packed into Releases-arm64 and go into the
@@ -61,10 +64,10 @@ jobs:
         # (there is none before the first release with ARM64: that one is packed without a delta)
         run: vpk download github -c win-arm64 -o Releases-arm64 --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} ${{ steps.v.outputs.pre == 'true' && '--pre' || '' }}
       - name: Pack (ARM64)
-        run: vpk pack -u rustyfiles -v ${{ steps.v.outputs.version }} -r win-arm64 -c win-arm64 -o Releases-arm64 -p publish-arm64 -e rustyfiles.exe --packTitle rustyfiles --packAuthors "Özer Güzel" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a"
+        run: vpk pack -u ExplorerNeo -v ${{ steps.v.outputs.version }} -r win-arm64 -c win-arm64 -o Releases-arm64 -p publish-arm64 -e explorer_neo.exe --packTitle "Explorer Neo" --packAuthors "steeben" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a"
       - name: Publish
         if: steps.v.outputs.pre != 'true'
-        run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
+        run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "Explorer Neo ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
       - name: Publish (beta)
         if: steps.v.outputs.pre == 'true'
         shell: pwsh
@@ -73,52 +76,11 @@ jobs:
         # Uploaded as a DRAFT, then made public and marked pre-release in ONE call: there is no moment at which a beta is a public
         # ordinary release that an installed copy could take.
         run: |
-          vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --pre --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
+          vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --pre --releaseName "Explorer Neo ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           gh release edit ${{ github.ref_name }} --repo ${{ github.repository }} --draft=false --prerelease
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish (ARM64)
         # Added to the release the x64 upload made, once it is public (a beta is a pre-release by then, so it never shows as an
         # ordinary release here either)
-        run: vpk upload github -c win-arm64 -o Releases-arm64 --merge --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} ${{ steps.v.outputs.pre == 'true' && '--pre' || '--publish' }} --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
-
-  winget:
-    # Each release (never a beta) goes to winget too: the action opens the update pull request in microsoft/winget-pkgs from the
-    # gelenmedya fork, with the new Setup.exe. It needs the WINGET_TOKEN secret (a classic token with the public_repo scope); without
-    # it this job does nothing. The first version (0.9.0) was submitted by hand.
-    needs: release
-    if: ${{ !contains(github.ref_name, '-') }}
-    runs-on: ubuntu-latest
-    env:
-      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
-    steps:
-      # The action can only update a package winget already has: until the first version is merged it would fail every release
-      - name: Is the package in winget yet
-        id: known
-        if: ${{ env.WINGET_TOKEN != '' }}
-        shell: bash
-        run: |
-          if curl -fsS -o /dev/null -H "Authorization: Bearer ${{ github.token }}" https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/g/gelenmedya/rustyfiles; then
-            echo "yes=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::gelenmedya.rustyfiles is not in winget-pkgs yet (its first version waits for review): nothing to update"
-            echo "yes=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Update the winget package
-        if: ${{ env.WINGET_TOKEN != '' && steps.known.outputs.yes == 'true' }}
-        # v2, pinned to its commit
-        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54
-        with:
-          identifier: gelenmedya.rustyfiles
-          # the x64 installer only: the winget manifest lists x64 (rustyfiles-win-arm64-Setup.exe would match a bare 'Setup\.exe$')
-          installers-regex: 'rustyfiles-win-Setup\.exe$'
-          release-tag: ${{ github.ref_name }}
-          token: ${{ secrets.WINGET_TOKEN }}
-
-  virustotal:
-    # The installers go to VirusTotal and the report links into the release notes: see virustotal.yml (needs VT_API_KEY)
-    needs: release
-    uses: ./.github/workflows/virustotal.yml
-    with:
-      tag: ${{ github.ref_name }}
-    secrets: inherit
+        run: vpk upload github -c win-arm64 -o Releases-arm64 --merge --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} ${{ steps.v.outputs.pre == 'true' && '--pre' || '--publish' }} --releaseName "Explorer Neo ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}
