@@ -406,15 +406,88 @@ pub fn open_main_window_made(
 /// (`rf_win::switcher::activate`): the plain call, then the thread-input route, and a flash of its taskbar button when Windows
 /// still refuses. No key is sent.
 pub fn open_main_window_in_front(start: Option<Location>, cx: &mut App) -> Option<rf_win::switcher::activate::Outcome> {
-    let handle = open_main_window_handle(start, None, None, cx)?;
+    // (asked for from the Start menu: shown without asking for the front, which would flash its button; `bring_forward` clicks it)
+    let focus = !rf_win::window::start_menu_in_front();
+    let handle = open_main_window_handle_focused(start, None, None, focus, cx)?;
     let hwnd = handle.update(cx, |_, window, _| look::window::hwnd_of(window)).ok().filter(|h| *h != 0)?;
-    Some(rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd))
+    Some(bring_forward(hwnd, cx))
+}
+
+/// Stephen's patch: brings a window asked for from outside to the front without a flashing taskbar button.
+pub(crate) fn bring_forward(hwnd: isize, cx: &mut App) -> rf_win::switcher::activate::Outcome {
+    // over Windows' Start menu no program may take the front by asking, which only flashed the button: the window is clicked, as
+    // the user would
+    if rf_win::window::start_menu_in_front() {
+        click_forward(hwnd, cx);
+        return rf_win::switcher::activate::Outcome::Done;
+    }
+    let step = rf_win::window::front_attempt(hwnd);
+    if rf_win::handover::tracing() {
+        rf_win::handover::trace(&format!("first: window {hwnd:#x}, in front at once: step {step}"));
+    }
+    if step != 0 {
+        return rf_win::switcher::activate::Outcome::Done;
+    }
+    // for a few seconds any flash Windows starts is taken back
+    cx.spawn(async move |cx| {
+        for _ in 0..40 {
+            cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            rf_win::window::stop_flash(hwnd);
+        }
+    })
+    .detach();
+    rf_win::switcher::activate::Outcome::Flashed
+}
+
+/// Brings `hwnd` to the front over the Start menu with a click on its title bar ([`rf_win::window::aim_at_title_bar`]); a few
+/// tries, then at least the menu is closed.
+fn click_forward(hwnd: isize, cx: &mut App) {
+    let wait = std::time::Duration::from_millis(60);
+    cx.spawn(async move |cx| {
+        for i in 0..6 {
+            // (the window has drawn)
+            cx.background_executor().timer(wait).await;
+            let Some(aim) = rf_win::window::aim_at_title_bar(hwnd, i) else {
+                if rf_win::handover::tracing() {
+                    rf_win::handover::trace(&format!("first: try {i}: no spot of window {hwnd:#x} shows"));
+                }
+                rf_win::window::close_start_menu();
+                continue;
+            };
+            // (it has seen the pointer, which says what the spot is; after a few tries it is clicked whatever it says)
+            cx.background_executor().timer(wait).await;
+            let clicked = rf_win::window::click_aim(hwnd, &aim, i >= 3);
+            cx.background_executor().timer(wait).await;
+            rf_win::window::after_click(hwnd, aim);
+            let front = rf_win::window::is_foreground(hwnd);
+            if rf_win::handover::tracing() {
+                let start = rf_win::window::start_menu_in_front();
+                rf_win::handover::trace(&format!("first: try {i} on window {hwnd:#x}: {aim:?} clicked {clicked}, in front {front}, start menu in front {start}"));
+            }
+            if front {
+                return;
+            }
+        }
+        rf_win::window::close_start_menu();
+    })
+    .detach();
 }
 
 fn open_main_window_handle(
     start: Option<Location>,
     ipc: Option<futures::channel::mpsc::UnboundedReceiver<String>>,
     bounds: Option<WindowBounds>,
+    cx: &mut App,
+) -> Option<AnyWindowHandle> {
+    open_main_window_handle_focused(start, ipc, bounds, true, cx)
+}
+
+/// [`open_main_window_handle`]; `focus` false: shown without being made the window in front (Stephen's patch).
+fn open_main_window_handle_focused(
+    start: Option<Location>,
+    ipc: Option<futures::channel::mpsc::UnboundedReceiver<String>>,
+    bounds: Option<WindowBounds>,
+    focus: bool,
     cx: &mut App,
 ) -> Option<AnyWindowHandle> {
     archive_icon::refresh_once();
@@ -430,6 +503,7 @@ fn open_main_window_handle(
         display_id,
         window_min_size: Some(size(px(720.), px(420.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
+        focus,
         ..TitleBar::window_options()
     };
     match gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx))) {

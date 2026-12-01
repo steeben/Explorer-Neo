@@ -1002,8 +1002,11 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
                 // desktop, a download manager), so this program is not the one in front and a plain request to come forward was
                 // refused (issue 379). The switcher's way to the front tries harder and flashes the button at worst.
                 let hwnd = crate::look::window::hwnd_of(window);
-                if hwnd == 0 || rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) == rf_win::switcher::activate::Outcome::Gone {
+                // (Stephen's patch: without a flashing button, `crate::bring_forward`)
+                if hwnd == 0 {
                     window.activate_window();
+                } else {
+                    crate::bring_forward(hwnd, cx);
                 }
             })
             .is_ok();

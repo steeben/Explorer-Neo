@@ -3,31 +3,39 @@
 //! icon is written into those shortcuts when it is chosen, after an install or an update, and at every start (an update may write the
 //! shortcuts again after its own hook has run); an empty icon gives the shortcut back the program's own.
 //!
-//! Only shortcuts whose target is a `rustyfiles.exe` are touched: a user's own shortcut of the same name to something else stays.
+//! Only shortcuts whose target is the app's program or launcher are touched: a shortcut to anything else stays.
 
 use std::path::{Path, PathBuf};
 
 use crate::shortcut;
 
-/// The name Velopack gives the shortcuts (the package title).
-const LINK: &str = "rustyfiles.lnk";
+/// The launcher a published copy of Explorer Neo has beside its `current\` folder, which its shortcuts start (Stephen's patch).
+const LAUNCHER: &str = "Explorer Neo.exe";
 
-/// The places rustyfiles' shortcuts are kept in: the Start menu's programs, the desktop, the taskbar's pins.
+/// Every shortcut in the places the app's are kept in: the Start menu's programs, the taskbar's pins, the desktop. Which of them
+/// are the app's is seen by their target ([`apply_to`]). (Stephen's patch: only "rustyfiles.lnk" was looked for, so the choice
+/// never reached the published copy's "Explorer Neo.lnk", and the taskbar kept the program's own icon.)
 pub fn candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
+    let mut dirs = Vec::new();
     if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
-        out.push(appdata.join(r"Microsoft\Windows\Start Menu\Programs").join(LINK));
-        out.push(appdata.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar").join(LINK));
+        dirs.push(appdata.join(r"Microsoft\Windows\Start Menu\Programs"));
+        dirs.push(appdata.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
     }
     if let Some(desktop) = crate::desktop::items::user_desktop_dir() {
-        out.push(desktop.join(LINK));
+        dirs.push(desktop);
     }
-    out
+    dirs.iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
+        .collect()
 }
 
-/// Whether a shortcut's target is rustyfiles' program.
+/// Whether a shortcut's target is the app's program, or the launcher that starts it.
 fn points_at_us(target: &str) -> bool {
-    Path::new(target).file_name().is_some_and(|n| crate::APP_EXE_NAMES.iter().any(|a| n.eq_ignore_ascii_case(a)))
+    Path::new(target).file_name().is_some_and(|n| n.eq_ignore_ascii_case(LAUNCHER) || crate::APP_EXE_NAMES.iter().any(|a| n.eq_ignore_ascii_case(a)))
 }
 
 /// The icon (`path`, index) a shortcut should have for the choice `wanted` (`None`: the program's own, an empty location).
@@ -96,5 +104,15 @@ mod tests {
         assert_eq!(apply_to(&links, None), 1);
         assert_eq!(shortcut::details(&ours).unwrap().icon, "", "the default: the program's own icon");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod neo_tests {
+    #[test]
+    fn the_launcher_and_the_program_are_ours() {
+        assert!(super::points_at_us(r"C:\Users\u\AppData\Local\ExplorerNeo\Explorer Neo.exe"));
+        assert!(super::points_at_us(r"C:\Users\u\AppData\Local\ExplorerNeo\current\explorer_neo.exe"));
+        assert!(!super::points_at_us(r"C:\Windows\explorer.exe"));
     }
 }

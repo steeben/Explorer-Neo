@@ -211,6 +211,164 @@ pub fn hand_foreground(owner: isize) {
     }
 }
 
+/// Stephen's patch: one try to put `hwnd` in front when another process asked for it (a Start menu pin starts a second copy that
+/// hands the folder over, and Windows may refuse the new window the front and flash its taskbar button red for some seconds).
+/// The plain call; then after an empty mouse movement, which makes this process the last that got input and so one that may take
+/// the front; then the switch Alt+Tab uses. Any flash is taken back. The step that put it in front (1 to 3), 0 while it is not.
+pub fn front_attempt(hwnd: isize) -> u8 {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput};
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, SetForegroundWindow, SwitchToThisWindow};
+    let h = HWND(hwnd as *mut _);
+    let step = unsafe {
+        let mut step = 1;
+        if GetForegroundWindow() != h {
+            let _ = SetForegroundWindow(h);
+        }
+        if GetForegroundWindow() != h {
+            step = 2;
+            let nudge = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } } };
+            SendInput(&[nudge], std::mem::size_of::<INPUT>() as i32);
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
+        }
+        if GetForegroundWindow() != h {
+            step = 3;
+            SwitchToThisWindow(h, true);
+        }
+        if GetForegroundWindow() == h { step } else { 0 }
+    };
+    stop_flash(hwnd);
+    step
+}
+
+/// Stephen's patch: whether the window in front is Windows' Start menu or its search. They keep the front while the program they
+/// started has shown no window, and no other program may take it meanwhile: a folder pinned in Start starts a second copy of us,
+/// which shows none and hands the folder to the running one.
+pub fn start_menu_in_front() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid != 0
+        && crate::tasklist::process_exe_path(pid)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            .is_some_and(|n| matches!(n.as_str(), "startmenuexperiencehost.exe" | "searchhost.exe" | "searchapp.exe"))
+}
+
+/// Closes the Start menu with an Escape, which goes to it as the window in front; nothing when it is not in front.
+pub fn close_start_menu() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_ESCAPE};
+    if !start_menu_in_front() {
+        return;
+    }
+    let key = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_ESCAPE, dwFlags: flags, ..Default::default() } } };
+    let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// A click being made on a window's title bar ([`aim_at_title_bar`]): where, and what to put back after it.
+#[derive(Clone, Copy, Debug)]
+pub struct Aim {
+    at: (i32, i32),
+    pointer: (i32, i32),
+    was_on_top: bool,
+}
+
+/// The first half of a click on an empty stretch of `hwnd`'s title bar, made as the user would: the one way a window comes to
+/// the front over Windows' Start menu, which no program may take the front from by asking (asking only flashed the taskbar
+/// button). The window is raised and the pointer moved to the `n`th of the usual empty spots that is this window's own. None when
+/// none is (another window lies over them).
+pub fn aim_at_title_bar(hwnd: isize, n: usize) -> Option<Aim> {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetWindowLongW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos, SetWindowPos,
+        WS_EX_TOPMOST, WindowFromPoint,
+    };
+    let h = HWND(hwnd as *mut _);
+    let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+        let was_on_top = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, still);
+        let mut r = RECT::default();
+        let spots: Vec<POINT> = GetWindowRect(h, &mut r).ok().map_or_else(Vec::new, |()| {
+            let s = GetDpiForWindow(h).max(96) as f32 / 96.0;
+            let y = r.top + (16.0 * s) as i32;
+            let width = r.right - r.left;
+            // (a new window has one tab: past it and before the caption buttons the bar is bare)
+            [r.left + width * 3 / 5, r.right - (220.0 * s) as i32, r.right - (320.0 * s) as i32, r.left + width / 2]
+                .into_iter()
+                .map(|x| POINT { x, y })
+                .filter(|p| {
+                    let under = WindowFromPoint(*p);
+                    !under.is_invalid() && GetAncestor(under, GA_ROOT) == h
+                })
+                .collect()
+        });
+        if spots.is_empty() {
+            if !was_on_top {
+                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, still);
+            }
+            return None;
+        }
+        let p = spots[n % spots.len()];
+        let mut back = POINT::default();
+        let _ = GetCursorPos(&mut back);
+        let _ = SetCursorPos(p.x, p.y);
+        Some(Aim { at: (p.x, p.y), pointer: (back.x, back.y), was_on_top })
+    }
+}
+
+/// The click itself, once the window has seen the pointer: made when the spot is bare caption (with `anywhere`, also when the
+/// window does not say so). Whether it was made.
+pub fn click_aim(hwnd: isize, aim: &Aim, anywhere: bool) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetCursorPos, GetSystemMetrics, HTCAPTION, SM_SWAPBUTTON, SendMessageW, WM_NCHITTEST, WindowFromPoint};
+    let (x, y) = aim.at;
+    let at = ((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff);
+    unsafe {
+        // (not when the user has moved the pointer meanwhile, or something has come over the spot: the click would go elsewhere)
+        let mut now = POINT::default();
+        let h = HWND(hwnd as *mut _);
+        if GetCursorPos(&mut now).is_err() || (now.x, now.y) != (x, y) || GetAncestor(WindowFromPoint(now), GA_ROOT) != h {
+            return false;
+        }
+        let caption = SendMessageW(h, WM_NCHITTEST, None, Some(LPARAM(at as i32 as isize))).0 == HTCAPTION as isize;
+        if !caption && !anywhere {
+            return false;
+        }
+        // (with the buttons swapped the main button is the right one)
+        let (down, up) = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) } else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
+        let button = |flags: MOUSE_EVENT_FLAGS| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } } };
+        SendInput(&[button(down), button(up)], std::mem::size_of::<INPUT>() as i32) == 2
+    }
+}
+
+/// Once the click has been handled: the pointer goes back, and the window is no longer kept on top.
+pub fn after_click(hwnd: isize, aim: Aim) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos, SetWindowPos};
+    unsafe {
+        let _ = SetCursorPos(aim.pointer.0, aim.pointer.1);
+        if !aim.was_on_top {
+            let _ = SetWindowPos(HWND(hwnd as *mut _), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Takes back a taskbar button's flash (Windows starts one when it refuses a window the front).
+pub fn stop_flash(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{FLASHW_STOP, FLASHWINFO, FlashWindowEx};
+    let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: HWND(hwnd as *mut _), dwFlags: FLASHW_STOP, uCount: 0, dwTimeout: 0 };
+    unsafe {
+        let _ = FlashWindowEx(&info);
+    }
+}
+
 /// Brings `hwnd` to the front and gives it the keyboard (the caller was allowed to by the app
 /// in front, see AllowSetForegroundWindow).
 ///

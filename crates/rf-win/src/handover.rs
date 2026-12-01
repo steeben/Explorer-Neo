@@ -517,7 +517,11 @@ fn grant_foreground(h: HANDLE) {
     use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     let mut pid = 0u32;
     let granted = unsafe { GetNamedPipeServerProcessId(h, &mut pid) }.is_ok() && pid != 0 && unsafe { AllowSetForegroundWindow(pid) }.is_ok();
-    trace(if granted { "second: foreground right passed to the first instance" } else { "second: foreground right could not be passed" });
+    if tracing() {
+        let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let what = if granted { "passed to the first instance" } else { "could not be passed" };
+        trace(&format!("second: foreground right {what} (window in front {:#x})", front.0 as isize));
+    }
 }
 
 fn request(pipe_name: &str, message: &str, lim: &Limits) -> Sent {
