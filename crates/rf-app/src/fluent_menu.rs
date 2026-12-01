@@ -510,6 +510,7 @@ pub fn close(window: &mut Window, cx: &mut App) {
         return;
     }
     gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    cx.refresh_windows();
     let wins: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
     // after the current update: a window can't be removed while it is the one being updated
     cx.defer(move |cx| {
@@ -630,6 +631,13 @@ fn open_level(
             if let RawWindowHandle::Win32(h) = h.as_raw() {
                 rf_win::window::set_dark_mode(h.hwnd.get(), dark);
                 crate::glass::keep_out_of_capture(h.hwnd.get());
+            }
+        }
+        // (Stephen's patch: on the custom Acrylic, the main windows' corners)
+        if !opaque && !liquid && theme::popups_follow_acrylic() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(RawWindowHandle::Win32(h)) = HasWindowHandle::window_handle(w).map(|h| h.as_raw()) {
+                theme::round_popup_corners(h.hwnd.get(), cx);
             }
         }
         cx.new(|cx| LevelView::new(view, level, liquid.then_some(dark), opaque, bounds, w, cx))

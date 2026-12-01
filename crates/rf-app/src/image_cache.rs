@@ -788,7 +788,11 @@ impl ImageCache {
         } else {
             key_of(&[&"extL", &&*e.ext, &key_size])
         };
-        let path = dir.join(&*e.name);
+        // (Stephen's patch: the picture every ordinary folder shares is an empty folder's, not the first folder's own)
+        let path = match (e.is_dir() && !per_file).then(crate::icons::plain_folder).flatten() {
+            Some(plain) => PathBuf::from(plain),
+            None => dir.join(&*e.name),
+        };
         let kind = if wants_thumb { Kind::Thumbnail } else { Kind::Icon };
         // every per-file picture (an exe's or a shortcut's icon too) is in the LRU, or browsing
         // folders of programs would keep them all until the app closes

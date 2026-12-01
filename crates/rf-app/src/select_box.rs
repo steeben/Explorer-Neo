@@ -195,6 +195,8 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
         ..Default::default()
     };
     let opaque = matches!(background, WindowBackgroundAppearance::Opaque);
+    // the app window keeps its active look while the popup has the keyboard
+    gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
     let opened = cx.open_window(opts, move |w, cx| {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if let Ok(h) = w.window_handle() {
@@ -203,15 +205,22 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
                 crate::glass::keep_out_of_capture(h.hwnd.get());
             }
         }
+        if !opaque && !liquid && crate::theme::popups_follow_acrylic() {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(RawWindowHandle::Win32(h)) = HasWindowHandle::window_handle(w).map(|h| h.as_raw()) {
+                crate::theme::round_popup_corners(h.hwnd.get(), cx);
+            }
+        }
         cx.new(|cx| SelectView::new(key, choices, search, main, liquid.then_some(dark), opaque, w, cx))
     });
     match opened {
         Ok(h) => {
-            // the app window keeps its active look while the popup has the keyboard
-            gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
             cx.default_global::<Host>().open = Some(h.into());
         }
-        Err(e) => log::warn!("select popup: {e:#}"),
+        Err(e) => {
+            gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+            log::warn!("select popup: {e:#}")
+        }
     }
 }
 
@@ -219,6 +228,7 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
 fn close_open(cx: &mut App) {
     let Some(w) = cx.default_global::<Host>().open.take() else { return };
     gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    cx.refresh_windows();
     cx.defer(move |cx| {
         let _ = w.update(cx, |_, window, _| window.remove_window());
     });

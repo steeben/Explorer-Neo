@@ -22,8 +22,6 @@ use crate::workspace::Workspace;
 /// Single-instance message: "pick this pipe's request".
 pub const PICK_PREFIX: &str = "\u{1}pick:";
 
-/// At most this many folders of rustyfiles' windows come into the dialog as tabs.
-const MORE_TABS: usize = 12;
 
 pub struct PickSession {
     pub req: Request,
@@ -41,6 +39,14 @@ pub struct PickSession {
     _sub: RefCell<Option<Subscription>>,
     /// Where the Open / Save button was last drawn, for Windows' "Snap To" (issue 148).
     pub ok_at: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Stephen's patch: the program that asked, for the title bar's picture.
+    pub app_exe: Option<PathBuf>,
+}
+
+/// The dialog's title, as the title bar and the window name have it: "Open — Discord".
+pub(crate) fn dialog_title(req: &Request) -> String {
+    let base = if req.title.trim().is_empty() { mode_title(req.mode).to_string() } else { req.title.clone() };
+    if req.app.is_empty() { base } else { format!("{base} — {}", req.app.trim_end_matches(".exe")) }
 }
 
 impl PickSession {
@@ -253,12 +259,36 @@ fn ok_label(req: &Request) -> SharedString {
     .into()
 }
 
+/// Stephen's patch: the dialog opens on the display of the app that asked, centred over its window as Windows' own dialog is (it
+/// opened in the middle of the main display). The display is named with the bounds: positions are that display's logical pixels.
+fn picker_bounds(owner: isize, cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let kept = cx.global::<crate::settings::Settings>().picker_size;
+    if let Some(place) = rf_win::window::owner_place(owner)
+        && let Some(display) = cx.displays().into_iter().find(|d| u64::from(d.id()) == place.monitor as u64)
+    {
+        let logical = |r: [i32; 4]| r.map(|v| v as f32 / place.scale);
+        let screen = logical(place.screen);
+        let size_ = picker_size_for(kept, size(px(screen[2]), px(screen[3])));
+        let work = logical(place.work);
+        let (w, h) = (f32::from(size_.width).min(work[2]), f32::from(size_.height).min(work[3]));
+        let [x, y] = centred_within(place.window.map(logical).unwrap_or(work), work, [w, h]);
+        return (WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h)))), Some(display.id()));
+    }
+    let screen = cx.primary_display().map(|d| d.bounds().size).unwrap_or(size(px(1920.), px(1080.)));
+    (WindowBounds::centered(picker_size_for(kept, screen), cx), None)
+}
+
+/// The corner that puts a window of `size` over the middle of `over`, moved as far as it must to lie inside `within`.
+/// Rectangles are `[x, y, width, height]`.
+fn centred_within(over: [f32; 4], within: [f32; 4], size: [f32; 2]) -> [f32; 2] {
+    [0, 1].map(|i| {
+        let wanted = over[i] + (over[i + 2] - size[i]) / 2.;
+        wanted.min(within[i] + within[i + 2] - size[i]).max(within[i]).round()
+    })
+}
+
 /// The size the user left the dialog at, else room for the list and the preview side by side: 1100x700, at most 70 % of the screen
 /// (issue 89: 1240x780 up to 85 % covered nearly all of a 1080p laptop's screen at its usual scaling).
-fn picker_size(cx: &App) -> Size<Pixels> {
-    let screen = cx.primary_display().map(|d| d.bounds().size).unwrap_or(size(px(1920.), px(1080.)));
-    picker_size_for(cx.global::<crate::settings::Settings>().picker_size, screen)
-}
 
 fn picker_size_for(kept: Option<[u16; 2]>, screen: Size<Pixels>) -> Size<Pixels> {
     match kept {
@@ -271,8 +301,17 @@ fn picker_size_for(kept: Option<[u16; 2]>, screen: Size<Pixels>) -> Size<Pixels>
 #[cfg(test)]
 mod size_tests {
     // (not `super::*`: GPUI's own `test` attribute would come with it)
-    use super::picker_size_for;
+    use super::{centred_within, picker_size_for};
     use gpui_kit::{px, size};
+
+    #[test]
+    fn the_dialog_is_centred_over_its_app_and_kept_on_that_display() {
+        // a window in the middle of a display to the right of the main one
+        let work = [3413., 0., 960., 1680.];
+        assert_eq!(centred_within([3513., 400., 760., 800.], work, [640., 500.]), [3573., 550.]);
+        // one hanging over the display's right and top edges: the dialog stays wholly on it
+        assert_eq!(centred_within([4200., -300., 700., 400.], work, [640., 500.]), [3733., 0.]);
+    }
 
     #[test]
     fn the_dialog_opens_at_the_size_it_was_left_at_within_the_screen() {
@@ -303,24 +342,17 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
         .find(|p| crate::is_dir_bounded(p.clone(), std::time::Duration::from_secs(2)) != Some(false))
         .map(Location::Path)
         .unwrap_or(Location::Home);
-    let title = {
-        let base = if req.title.trim().is_empty() { mode_title(req.mode).to_string() } else { req.title.clone() };
-        if req.app.is_empty() { base } else { format!("{base} — {}", req.app.trim_end_matches(".exe")) }
-    };
+    let title = dialog_title(&req);
     let owner = req.owner;
+    let (bounds, display_id) = picker_bounds(owner, cx);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(picker_size(cx), cx)),
+        window_bounds: Some(bounds),
+        display_id,
         window_min_size: Some(size(px(640.), px(400.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
         ..gpui_kit::component::TitleBar::window_options()
     };
-    // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in
-    let start_path = start.path().map(Path::to_path_buf);
-    let others: Vec<PathBuf> = crate::workspace::open_folders(cx)
-        .into_iter()
-        .filter(|p| start_path.as_ref().is_none_or(|s| !s.as_os_str().eq_ignore_ascii_case(p.as_os_str())))
-        .take(MORE_TABS)
-        .collect();
+    // (Stephen's patch: no tabs in a dialog: the folders open in the app's own windows no longer come along, as in Windows' dialog)
     let pipe = RefCell::new(Some(pipe));
     let shown_hwnd = Rc::new(Cell::new(0isize));
     let sh = shown_hwnd.clone();
@@ -341,9 +373,6 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
         let pipe = pipe.borrow_mut().take();
         cx.new(|cx| {
             let mut ws = Workspace::new(Some(start), None, window, cx);
-            for p in others {
-                ws.add_quiet_tab(Location::Path(p), window, cx);
-            }
             // (the box's own words, shown while it is empty: the strip has no label beside it any more)
             let hint = if req.mode == Mode::Folder { t!("Klasör:") } else { t!("Dosya adı:") }.trim_end_matches(':').to_string();
             let name = cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(req.file_name.clone()));
@@ -356,6 +385,7 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
                 touched: Cell::new(false),
                 _sub: RefCell::new(None),
                 ok_at: Rc::new(Cell::new(None)),
+                app_exe: (owner != 0).then(|| rf_win::window::exe_of_window(owner)).flatten(),
             });
             let sub = cx.subscribe_in(&name, window, |ws: &mut Workspace, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -645,6 +675,13 @@ pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<W
                 return finish(ws, if s.req.multi { files } else { files.into_iter().take(1).collect() }, window);
             }
             let names = parse_names(&text);
+            // (Stephen's patch: a shortcut to a folder typed by name opens that folder)
+            if let [one] = names.as_slice()
+                && let Some(link) = resolve(dir.as_deref(), one).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
+                && let Some(to) = crate::folder_view::shortcut_folder(&link)
+            {
+                return navigate(ws, to, window, cx);
+            }
             if names.is_empty() {
                 if let [(p, true)] = sel.as_slice() {
                     navigate(ws, p.clone(), window, cx);

@@ -185,7 +185,7 @@ impl Palette {
         // could hardly be told from the others), the selected tab the bars' white, open into them.
         if explorer_look && !p.dark {
             // (and paler in a window that is not the active one, so it is plain which window is)
-            p.titlebar_bg = if window.is_window_active() { hex(0xE0E0E0) } else { hex(0xF0F0F0) };
+            p.titlebar_bg = if looks_active(window) { hex(0xE0E0E0) } else { hex(0xF0F0F0) };
             p.sidebar_bg = hex(0xFFFFFF);
             p.content_bg = hex(0xFFFFFF);
             p.address_bg = hex(0xFAFAFA);
@@ -197,7 +197,7 @@ impl Palette {
         // selected tab that grey too, so that it runs on into the row under it
         if explorer_look && p.dark && crate::settings::theme_override() != crate::settings::ThemePref::Black {
             // (not pure black: a colour theme shows on it; lighter in a window that is not the active one)
-            p.titlebar_bg = strip_base(true, window.is_window_active());
+            p.titlebar_bg = strip_base(true, looks_active(window));
             p.address_bg = hex(0x202020);
             p.toolbar_bg = hex(0x202020);
             p.tab_active = hex(0x202020);
@@ -217,7 +217,7 @@ impl Palette {
                 p.sidebar_bg = Hsla { a: a(v), ..base };
             }
             if let Some(v) = crate::settings::acrylic_area("tabs") {
-                p.titlebar_bg = Hsla { a: a(v), ..strip_base(p.dark, window.is_window_active()) };
+                p.titlebar_bg = Hsla { a: a(v), ..strip_base(p.dark, looks_active(window)) };
             }
             if let Some(v) = crate::settings::acrylic_area("address") {
                 p.address_bg = Hsla { a: a(v), ..base };
@@ -337,11 +337,40 @@ pub fn popup_material(liquid: bool) -> WindowBackgroundAppearance {
 /// step toward grey in one that is not.
 fn strip_base(dark: bool, active: bool) -> Hsla {
     match (dark, active) {
-        (true, true) => hex(0x0D0D0D),
+        (true, true) => hex(0x080808),
         (true, false) => hex(0x191919),
         (false, true) => hex(0xE0E0E0),
         (false, false) => hex(0xF0F0F0),
     }
+}
+
+/// Stephen's patch: whether a window looks active: it is the active one, or it was the last that was and a menu, flyout or list of
+/// ours has the keyboard now (the strip went pale as if the window were left, whenever one opened).
+pub fn looks_active(window: &Window) -> bool {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = window.window_handle().window_id().as_u64();
+    let popup_open = gpui_windows::KEEP_ACTIVE_LOOK.load(std::sync::atomic::Ordering::Relaxed);
+    if window.is_window_active() {
+        // (not while a popup is open: the popup is the active one then, and it is not the window to remember)
+        if !popup_open {
+            LAST.store(id, std::sync::atomic::Ordering::Relaxed);
+        }
+        return true;
+    }
+    popup_open && LAST.load(std::sync::atomic::Ordering::Relaxed) == id
+}
+
+/// Stephen's patch: a popup on the custom Acrylic gets the main windows' round corners. Set again a moment later: the material,
+/// applied after the window is made, asks for a menu's small ones.
+pub fn round_popup_corners(hwnd: isize, cx: &mut App) {
+    rf_win::window::set_round_corners(hwnd);
+    cx.spawn(async move |cx| {
+        for wait in [16u64, 60, 200] {
+            cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
+            rf_win::window::set_round_corners(hwnd);
+        }
+    })
+    .detach();
 }
 
 pub fn acrylic_layers(p: &Palette) -> (Option<Hsla>, Option<Hsla>) {

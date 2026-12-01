@@ -209,7 +209,7 @@ pub(crate) fn merge_hover_tick(dragged: isize, pt: (i32, i32), cx: &mut App) {
         && let Some(old) = before.and_then(|h| wins.iter().find(|w| w.hwnd == h))
     {
         let ws = old.ws.clone();
-        let _ = old.handle.update(cx, |_, _, cx| ws.update(cx, |ws, cx| ws.set_merge_hover(None, cx)));
+        let _ = old.handle.update(cx, |_, window, cx| ws.update(cx, |ws, cx| ws.set_merge_hover(None, window, cx)));
     }
     let mut r = RECT::default();
     let have_rect = unsafe { GetWindowRect(HWND(dragged as *mut _), &mut r).is_ok() };
@@ -220,15 +220,15 @@ pub(crate) fn merge_hover_tick(dragged: isize, pt: (i32, i32), cx: &mut App) {
         let mut tr = RECT::default();
         if unsafe { GetWindowRect(HWND(wins[ix].hwnd as *mut _), &mut tr).is_ok() } {
             let tab_left = (r.left as f32 + FIRST_TAB_X * wins[src].scale - tr.left as f32) / wins[ix].scale;
-            let title: SharedString = {
-                let src_ws = wins[src].ws.read(cx);
-                src_ws.active_tab().read(cx).title(cx).to_string().into()
-            };
-            let ws = wins[ix].ws.clone();
-            let _ = wins[ix].handle.update(cx, |_, _, cx| ws.update(cx, |ws, cx| ws.set_merge_hover(Some((tab_left, title)), cx)));
+            let held: Option<Location> = wins[src].ws.read(cx).tabs.first().map(|t| t.left.read(cx).location().clone());
+            if let Some(held) = held {
+                let ws = wins[ix].ws.clone();
+                let _ = wins[ix].handle.update(cx, |_, window, cx| ws.update(cx, |ws, cx| ws.set_merge_hover(Some((tab_left, held)), window, cx)));
+            }
         }
     }
-    // over a strip the dragged window is its tab alone, drawn in that strip (`tab_merge_ghost`); away from it, it is itself again
+    // over a strip the dragged window is its tab alone, standing in that window's strip (`MergePreview`); away from it, it is
+    // itself again
     if before.is_some() != now_target.is_some() {
         cloak_window(dragged, now_target.is_some());
     }
@@ -243,43 +243,31 @@ pub(crate) fn merge_dragged_window(dragged: isize, pt: (i32, i32), cx: &mut App)
     let wins = merge_windows(cx);
     let target = merge_target(&wins, dragged, pt).filter(|ix| shown == Some(wins[*ix].hwnd));
     let src = wins.iter().position(|w| w.hwnd == dragged);
-    // (whatever happens, no window keeps a gap)
-    let mut at = None;
+    // (every other window gives back what it showed; the target keeps its preview as the tab)
+    let mut kept = false;
     for (i, w) in wins.iter().enumerate() {
         let ws = w.ws.clone();
-        let got = w.handle.update(cx, |_, _, cx| ws.update(cx, |ws, cx| ws.take_merge_hover(cx))).ok().flatten();
-        if Some(i) == target {
-            at = got;
-        }
+        let commit = src.is_some() && Some(i) == target;
+        let got = w.handle.update(cx, |_, window, cx| ws.update(cx, |ws, cx| ws.take_merge_hover(commit, window, cx))).unwrap_or(false);
+        kept |= commit && got;
     }
     let (Some(src), Some(target)) = (src, target) else {
         // not over a strip: the window is whole again
         cloak_window(dragged, false);
         return;
     };
-    // every tab of the dragged window goes over (it has one, unless tabs were opened in it meanwhile)
-    let locs: Vec<Location> = wins[src].ws.read(cx).tabs.iter().map(|t| t.left.read(cx).location().clone()).collect();
-    if locs.is_empty() {
-        cloak_window(dragged, false);
-        return;
-    }
+    // every tab of the dragged window goes over (it has one, unless tabs were opened in it meanwhile); the first is there
+    // already when its preview was kept
+    let locs: Vec<Location> = wins[src].ws.read(cx).tabs.iter().skip(usize::from(kept)).map(|t| t.left.read(cx).location().clone()).collect();
     let dst_ws = wins[target].ws.clone();
     let ok = wins[target]
         .handle
         .update(cx, |_, window, cx| {
             dst_ws.update(cx, |ws, cx| {
-                for (k, loc) in locs.into_iter().enumerate() {
+                for loc in locs {
                     ws.open_tab(loc, window, cx);
-                    if let Some(at) = at {
-                        let last = ws.tabs.len() - 1;
-                        ws.move_tab(last, (at + k).min(last), window, cx);
-                    }
+                    ws.tab_anim = None;
                 }
-                // (the preview showed the tab in its place with the others slid aside: it is simply there now, not grown in again,
-                // and the selected tab's fill is under it without gliding over)
-                ws.tab_anim = None;
-                ws.tab_pill = None;
-                ws.tab_pill_ix = None;
             });
             window.activate_window();
         })
@@ -296,6 +284,19 @@ fn is_layered_or_tool(h: windows::Win32::Foundation::HWND) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT};
     let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
     ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) != 0
+}
+
+/// Stephen's patch: another window's tab held over this window's tabs, shown as it will be: a tab of its own in the strip with its
+/// page in the window, the selected one, under the pointer.
+struct MergePreview {
+    /// The held tab here.
+    view: Entity<FolderView>,
+    /// Added for the preview (false: the page is one a window has once, Settings, and the tab was here already).
+    added: bool,
+    /// The tab that was selected before.
+    before: Entity<FolderView>,
+    /// The held tab's left edge in the strip (logical px).
+    left: f32,
 }
 
 /// Payload while a tab is dragged (reordering).
@@ -355,6 +356,9 @@ impl Tab {
         }
     }
 }
+
+/// How long the border of an Open / Save dialog pulses when its app is clicked.
+const DIALOG_PULSE: std::time::Duration = std::time::Duration::from_millis(700);
 
 pub struct Workspace {
     tabs: Vec<Tab>,
@@ -474,12 +478,14 @@ pub struct Workspace {
     tab_shift: Vec<crate::motion::Tween>,
     tab_drag_watch: Option<Task<()>>,
     tab_shift_ticker: Option<Task<()>>,
+    /// Stephen's patch: an Open / Save dialog whose app was clicked while it is open: when, so that its border pulses; and the task
+    /// that draws the pulse.
+    dialog_pulse: Option<std::time::Instant>,
+    pulse_ticker: Option<Task<()>>,
     /// Stephen's patch: another window, dragged by its tab, is held over this window's tabs: the place its tab would take (the tabs
     /// from there on stand one place to the right); and that there was one (the tabs slide back when it leaves).
-    tab_merge_at: Option<usize>,
+    tab_merge: Option<MergePreview>,
     tab_merge_settle: bool,
-    /// The held tab as this strip draws it: its left edge in the strip (logical px), its name, and when it came (it fades in).
-    tab_merge_ghost: Option<(f32, SharedString, std::time::Instant)>,
     /// Stephen's patch: the task that draws the window again while a sidebar heading's chevron turns (`crate::motion::drive`).
     section_ticker: Option<Task<()>>,
     /// Stephen's patch: a tab that has just closed: where it stood, how wide it was, its number and when. The tabs after it glide
@@ -690,6 +696,7 @@ pub fn main_windows(cx: &App) -> Vec<AnyWindowHandle> {
 
 /// The folders open in the tabs of rustyfiles' windows (not an Open / Save dialog's), each once, in the order of the windows and their
 /// tabs. Issue 226: the dialog offers them as tabs of its own, one click away.
+#[allow(dead_code)] // (the Open / Save dialog took the other windows' folders as tabs; it has none now)
 pub(crate) fn open_folders(cx: &App) -> Vec<PathBuf> {
     let open = cx.windows();
     let mut out: Vec<PathBuf> = Vec::new();
@@ -1382,9 +1389,10 @@ impl Workspace {
             tab_shift: Vec::new(),
             tab_drag_watch: None,
             tab_shift_ticker: None,
-            tab_merge_at: None,
+            dialog_pulse: None,
+            pulse_ticker: None,
+            tab_merge: None,
             tab_merge_settle: false,
-            tab_merge_ghost: None,
             section_ticker: None,
             pane_slide: None,
             drag_hover_tab: None,
@@ -1469,6 +1477,38 @@ impl Workspace {
             for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
                 v.update(cx, |v, cx| v.set_picking(patterns.clone(), folders_only, cx));
             }
+        }
+        // (Stephen's patch: the dialog holds its app shut; a click on the app makes the dialog's border pulse)
+        let (dialog_hwnd, owner) = (crate::look::window::hwnd_of(window), session.req.owner);
+        let accent = gpui_kit::Rgba::from(Palette::for_window(window).accent);
+        let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+        rf_win::window::set_border_color(dialog_hwnd, byte(accent.r), byte(accent.g), byte(accent.b));
+        if owner != 0 {
+            cx.spawn(async move |this, cx| {
+                let mut was_down = false;
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
+                    if !rf_win::window::click_on_blocked_app(dialog_hwnd, owner, &mut was_down) {
+                        continue;
+                    }
+                    // the click took the front (to another window that lay over the app): it was not one on the app
+                    cx.background_executor().timer(std::time::Duration::from_millis(90)).await;
+                    if !rf_win::window::is_foreground(dialog_hwnd) {
+                        continue;
+                    }
+                    if this
+                        .update(cx, |ws, cx| {
+                            ws.dialog_pulse = Some(std::time::Instant::now());
+                            crate::motion::drive(&mut ws.pulse_ticker, DIALOG_PULSE, cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         self.picker = Some(session);
         cx.default_global::<MainPlacements>().0.remove(&window.window_handle().window_id());
@@ -1730,6 +1770,7 @@ impl Workspace {
     }
 
     /// A tab for `loc` at the end of the strip, left in the background (no animation, the active tab stays).
+    #[allow(dead_code)]
     pub(crate) fn add_quiet_tab(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.new_view(loc, window, cx);
         self.tabs.push(Tab { left: view, right: None, right_active: false });
@@ -1942,6 +1983,10 @@ impl Workspace {
 
     /// A new tab asked for by the user (Ctrl+T, "+", the tab menu): Home, or the folder of the tab in front when the setting says so.
     fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // (Stephen's patch: an Open / Save dialog has no tabs)
+        if self.picker.is_some() {
+            return;
+        }
         let current = cx.global::<crate::settings::Settings>().new_tab_opens == crate::settings::NewTabOpens::Current;
         let front = self.tabs.get(self.active).map(|t| t.view().read(cx).location().clone());
         self.open_tab(new_tab_start(current, front), window, cx);
@@ -1976,48 +2021,103 @@ impl Workspace {
     }
 
     /// Stephen's patch: a window dragged by its tab is over this window's tabs, its tab's left edge at `tab_left` (this window's
-    /// logical px), or it left (`None`): the tabs make room where it would go.
-    fn set_merge_hover(&mut self, held: Option<(f32, SharedString)>, cx: &mut Context<Self>) {
+    /// logical px) showing `held`, or it left (`None`).
+    fn set_merge_hover(&mut self, held: Option<(f32, Location)>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((x, loc)) = held else {
+            self.drop_merge_preview(window, cx);
+            return;
+        };
         let slot = self.tab_w_last.max(TAB_MIN_W) + 4.;
-        let held = held.map(|(x, title)| (x - f32::from(self.tab_scroll.bounds().origin.x) - f32::from(self.tab_scroll.offset().x), title));
-        let at = held.as_ref().map(|(left, _)| (((left - 4.) / slot).round().max(0.) as usize).min(self.tabs.len()));
-        if at != self.tab_merge_at {
-            self.tab_merge_at = at;
-            self.tab_merge_settle = true;
-            cx.notify();
-        }
-        match held {
-            Some((left, title)) => {
-                let left = left.clamp(0., 4. + self.tabs.len() as f32 * slot);
-                let since = self.tab_merge_ghost.as_ref().map_or_else(std::time::Instant::now, |g| g.2);
-                if self.tab_merge_ghost.as_ref().is_none_or(|g| (g.0 - left).abs() > 0.4) {
-                    if self.tab_merge_ghost.is_none() {
-                        crate::motion::drive(&mut self.tab_shift_ticker, crate::motion::PANE, cx);
-                    }
-                    self.tab_merge_ghost = Some((left, title, since));
-                    cx.notify();
-                }
+        let left = x - f32::from(self.tab_scroll.bounds().origin.x) - f32::from(self.tab_scroll.offset().x);
+        if let Some(m) = self.tab_merge.as_mut() {
+            let left = left.clamp(0., 4. + self.tabs.len().saturating_sub(1) as f32 * slot);
+            if (m.left - left).abs() > 0.4 {
+                m.left = left;
+                cx.notify();
             }
+            return;
+        }
+        if self.tabs.is_empty() {
+            return;
+        }
+        let before = self.tabs[self.active].left.clone();
+        // (Settings and the Recycle Bin are one tab per window: the one here is shown)
+        let there = matches!(loc, Location::Settings | Location::RecycleBin).then(|| self.tab_showing(&loc, cx)).flatten();
+        let (ix, added) = match there {
+            Some(ix) => (ix, false),
             None => {
-                if self.tab_merge_ghost.take().is_some() {
-                    cx.notify();
+                let at = (((left - 4.) / slot).round().max(0.) as usize).min(self.tabs.len());
+                let view = self.new_view(loc, window, cx);
+                self.tab_shift.resize(self.tabs.len(), crate::motion::Tween::at(0., crate::motion::PANE));
+                self.tabs.insert(at, Tab { left: view, right: None, right_active: false });
+                self.tab_shift.insert(at, crate::motion::Tween::at(0., crate::motion::PANE));
+                // (the tabs after it glide out of its way)
+                for t in self.tab_shift.iter_mut().skip(at + 1) {
+                    t.jump(-slot);
+                    t.aim(0.);
                 }
+                crate::motion::drive(&mut self.tab_shift_ticker, crate::motion::PANE, cx);
+                (at, true)
             }
-        }
+        };
+        let view = self.tabs[ix].left.clone();
+        let left = left.clamp(0., 4. + self.tabs.len().saturating_sub(1) as f32 * slot);
+        self.tab_merge = Some(MergePreview { view, added, before, left });
+        self.tab_anim = None;
+        self.tab_pill = None;
+        self.tab_pill_ix = None;
+        self.tab_scrolled_to = None;
+        self.activate(ix, window, cx);
     }
 
-    /// The gap is over (the window was let go): where it was. The tabs stand in their places at once.
-    fn take_merge_hover(&mut self, cx: &mut Context<Self>) -> Option<usize> {
-        let at = self.tab_merge_at.take();
-        self.tab_merge_ghost = None;
-        if at.is_some() || self.tab_merge_settle {
-            self.tab_merge_settle = false;
-            for t in self.tab_shift.iter_mut() {
-                t.jump(0.);
+    /// The held tab left: it goes, the tabs close up and the tab selected before is again.
+    fn drop_merge_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = self.tab_merge.take() else { return };
+        let slot = self.tab_w_last.max(TAB_MIN_W) + 4.;
+        if m.added && let Some(ix) = self.tabs.iter().position(|t| t.left == m.view) {
+            // (where each tab stands on the screen now, to glide from there to its place)
+            let stood: Vec<f32> = (0..self.tabs.len()).map(|j| j as f32 * slot + self.tab_shift.get(j).map_or(0., |t| t.value())).collect();
+            self.tabs.remove(ix);
+            self.tab_shift = vec![crate::motion::Tween::at(0., crate::motion::PANE); self.tabs.len()];
+            for (j, t) in self.tab_shift.iter_mut().enumerate() {
+                let old = stood[j + usize::from(j >= ix)];
+                t.jump(old - j as f32 * slot);
+                t.aim(0.);
             }
-            cx.notify();
+            self.tab_merge_settle = true;
+            crate::motion::drive(&mut self.tab_shift_ticker, crate::motion::PANE, cx);
         }
-        at
+        let back = self.tabs.iter().position(|t| t.left == m.before).unwrap_or(0).min(self.tabs.len().saturating_sub(1));
+        self.tab_pill = None;
+        self.tab_pill_ix = None;
+        self.tab_scrolled_to = None;
+        self.activate(back, window, cx);
+    }
+
+    /// The held window was let go: with `commit` the preview here stays as its tab, at the place it is held over; else it goes.
+    /// Whether a preview was kept.
+    fn take_merge_hover(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !commit {
+            self.drop_merge_preview(window, cx);
+            return false;
+        }
+        let Some(m) = self.tab_merge.take() else { return false };
+        if let Some(from) = self.tabs.iter().position(|t| t.left == m.view)
+            && m.added
+        {
+            let slot = self.tab_w_last.max(TAB_MIN_W) + 4.;
+            let to = (((m.left - 4.) / slot).round().max(0.) as usize).min(self.tabs.len() - 1);
+            self.move_tab(from, to, window, cx);
+        }
+        // (they stand where the preview had them: nothing glides again)
+        for t in self.tab_shift.iter_mut() {
+            t.jump(0.);
+        }
+        self.tab_merge_settle = false;
+        self.tab_pill = None;
+        self.tab_pill_ix = None;
+        cx.notify();
+        true
     }
 
     fn move_tab(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -3053,7 +3153,74 @@ impl Workspace {
         crate::fluent_menu::is_open(cx) || crate::flyout::is_open(cx) || self.ops.read(cx).open
     }
 
-    fn render_titlebar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Stephen's patch: an Open / Save dialog's title bar: the asking app's picture and "Open — Discord", and the close button only.
+    /// No tabs, no window buttons: it is a dialog, not a window.
+    fn picker_titlebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pk) = self.picker.clone() else { return div().into_any_element() };
+        let icon = pk.app_exe.as_ref().and_then(|exe| {
+            let dir = exe.parent()?.to_path_buf();
+            let name = exe.file_name()?.to_string_lossy().into_owned();
+            let e = rf_core::Entry::new(&name, rf_core::EntryKind::File, 0, 0, 0, 0x20);
+            self.images.update(cx, |c, cx| c.icon_sized(&dir, &e, 32, cx))
+        });
+        // (the drag area and the close button side by side, as the component's own bar has them: a button inside the drag area is
+        // taken for part of it, and the X did nothing)
+        h_flex()
+            .id("picker-titlebar")
+            .flex_shrink_0()
+            .w_full()
+            .h(theme::titlebar_h())
+            .bg(p.titlebar_bg)
+            .items_center()
+            .child(
+                h_flex()
+                    .id("picker-drag")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .pl(px(12.))
+                    .gap_2()
+                    .window_control_area(WindowControlArea::Drag)
+                    .children(icon.map(|im| img(im).size(px(16.)).flex_shrink_0()))
+                    .child(div().min_w_0().truncate().text_sm().text_color(p.text).child(crate::picker::dialog_title(&pk.req))),
+            )
+            .child(
+                div()
+                    .id("picker-close")
+                    .w(px(46.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(p.text)
+                    .hover(|s| s.bg(gpui_kit::rgb(0xC42B1C)).text_color(gpui_kit::rgb(0xFFFFFF)))
+                    .window_control_area(WindowControlArea::Close)
+                    .child(Icon::new(L::X).size(px(14.))),
+            )
+            .into_any_element()
+    }
+
+    /// Stephen's patch: the swell of an Open / Save dialog's accent border, twice, when the app behind it is clicked.
+    fn dialog_border(&self, p: &Palette) -> Option<Div> {
+        self.picker.as_ref()?;
+        let t = self.dialog_pulse.map_or(1., |at| at.elapsed().as_secs_f32() / DIALOG_PULSE.as_secs_f32()).clamp(0., 1.);
+        // two beats that die away: 1 at the click, 0 at a quarter, back to a half, 0 again
+        let a = if t >= 1. { 0. } else { (1. - t) * (0.5 + 0.5 * (4. * std::f32::consts::PI * t).cos()) };
+        let c = Hsla { l: p.accent.l + (1. - p.accent.l) * 0.55 * a, ..p.accent };
+        // (the resting 1 px is Windows' own border, `set_border_color`: it reaches the top and follows the corners; this adds the swell)
+        (a > 0.).then(|| div().absolute().top_0().left_0().size_full().rounded(px(8.)).border_color(c).border(px(3. * a)))
+    }
+
+    fn render_titlebar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.picker.is_some() {
+            return self.picker_titlebar(p, cx);
+        }
+        self.render_tabs_titlebar(p, window, cx).into_any_element()
+    }
+
+    fn render_tabs_titlebar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let popups_open = self.popups_open(cx);
         // the saved session this window holds, at the far left of the tabs
         let session_label = self.session_name.clone().filter(|n| cx.global::<crate::settings::Settings>().saved_sessions.iter().any(|s| &s.name == n)).map(|name| {
@@ -3161,16 +3328,21 @@ impl Workspace {
             let to = (((left - 4.) / slot_w).round().max(0.) as usize).min(self.tabs.len().saturating_sub(1));
             (from, left, to)
         });
+        // (another window's tab held over the strip is drawn as a dragged one: under the pointer, the others making room)
+        let drag_state = drag_state.or_else(|| {
+            let m = self.tab_merge.as_ref().filter(|m| live && m.added)?;
+            let from = self.tabs.iter().position(|t| t.left == m.view)?;
+            let left = m.left.clamp(0., base_x(self.tabs.len().saturating_sub(1)));
+            let to = (((left - 4.) / slot_w).round().max(0.) as usize).min(self.tabs.len().saturating_sub(1));
+            Some((from, left, to))
+        });
         self.tab_shift.resize(self.tabs.len(), crate::motion::Tween::at(0., crate::motion::PANE));
         let mut sliding = false;
-        let merge_at = self.tab_merge_at.filter(|_| live);
-        let merge_live = live && (self.tab_merge_at.is_some() || self.tab_merge_settle);
+        let merge_live = live && (self.tab_merge.is_some() || self.tab_merge_settle);
         for (j, tw) in self.tab_shift.iter_mut().enumerate() {
             let target = match drag_state {
                 Some((from, _, to)) if from < to && j > from && j <= to => -slot_w,
                 Some((from, _, to)) if to < from && j >= to && j < from => slot_w,
-                // (another window's tab held over the strip: room for it)
-                None if merge_at.is_some_and(|to| j >= to) => slot_w,
                 _ => 0.,
             };
             if drag_state.is_none() && !merge_live {
@@ -3181,7 +3353,7 @@ impl Workspace {
             }
         }
         // (the gap closed and the tabs are back: nothing more to slide)
-        if self.tab_merge_at.is_none() && self.tab_merge_settle && !sliding && !self.tab_shift.iter().any(|t| t.running()) {
+        if self.tab_merge.is_none() && self.tab_merge_settle && !sliding && !self.tab_shift.iter().any(|t| t.running()) {
             self.tab_merge_settle = false;
         }
         if sliding {
@@ -3232,8 +3404,7 @@ impl Workspace {
                     .w(px(tab_w))
                     .h(px(tab_h))
                     .map(|d| if joined { d.rounded_t(theme::RADIUS) } else { d.rounded(theme::RADIUS) })
-                    // (another window's tab held over the strip is shown as the selected one: this one's fill waits)
-                    .when(self.tab_merge_ghost.is_none(), |d| d.bg(p.tab_active)),
+                    .bg(p.tab_active),
             );
         } else {
             self.tab_pill = None;
@@ -3502,40 +3673,6 @@ impl Workspace {
             };
         }
         tabs = tabs.children(closing_place(self.tabs.len()));
-        // (Stephen's patch: the strip is as wide as its tabs, and cut there: the tabs pushed one place to the right need that place,
-        // or the last of them was not drawn until the merge)
-        if merge_live && self.tab_merge_at.is_some() {
-            tabs = tabs.child(div().flex_shrink_0().w(px(slot_w - 4.)).h(px(1.)));
-        }
-        // (Stephen's patch) another window's tab held over this strip: drawn here, under the pointer, in the room the tabs made
-        if let Some((left, title, since)) = self.tab_merge_ghost.clone().filter(|_| live) {
-            let t = crate::motion::progress(since, crate::motion::FAST, crate::motion::ease_enter);
-            let strip_face = Hsla { a: 1.0, ..p.titlebar_bg };
-            let ghost = div()
-                .absolute()
-                .left(px(left))
-                .bottom_0()
-                .w(px(tab_w))
-                .h(px(tab_h))
-                .opacity(t)
-                .rounded_t(theme::RADIUS)
-                .bg(strip_face)
-                .shadow_md()
-                .child(div().absolute().inset_0().rounded_t(theme::RADIUS).bg(p.tab_active))
-                .child(
-                    h_flex()
-                        .relative()
-                        .size_full()
-                        .px_3()
-                        .gap_2()
-                        .items_center()
-                        .text_sm()
-                        .text_color(p.text)
-                        .child(Icon::new(L::Folder).size(px(14.)).text_color(p.text_secondary))
-                        .child(div().min_w_0().truncate().child(title)),
-                );
-            tabs = tabs.child(deferred(ghost).with_priority(1));
-        }
         self.tab_lens_claimed = tab_claimed;
         // over glass the "+" sits in a round lens (a constant key: it never slides)
         let plus_lens = self.tab_lens;
@@ -7725,7 +7862,6 @@ impl Render for Workspace {
                             .children(star_strip)
                             .children(donate_strip)
                             .when(show_statusbar, |d| d.child(status))
-                            .children(picker_footer)
                             // Windows' own Open / Save keys in rustyfiles' dialog (issue 389): Alt+S saves, Alt+O opens (a folder dialog
                             // takes either), Alt+N goes to the name box; from the list or from the box
                             .when(self.picker.is_some(), |d| {
@@ -7766,6 +7902,8 @@ impl Render for Workspace {
                             }),
                     ),
             )
+            // (Stephen's patch: an Open / Save dialog's name, type and buttons span the whole width, under the sidebar too, as Windows' do)
+            .children(picker_footer)
             .when(!windows_theme && !compact, |d| d.child(div().h(px(8.))))
             // Last children = painted on top.
             .children(crate::status_center::render_flyout(
@@ -7796,6 +7934,8 @@ impl Render for Workspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(br)
             }))
+            // (last: over everything)
+            .children(self.dialog_border(&p))
     }
 }
 

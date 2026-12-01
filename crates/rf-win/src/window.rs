@@ -161,6 +161,110 @@ pub fn set_round_corners(hwnd: isize) {
     }
 }
 
+/// Where another program's window is, for putting its dialog over it.
+pub struct OwnerPlace {
+    /// The monitor it is on (its handle).
+    pub monitor: isize,
+    /// That monitor's scale (1.0 at 96 DPI).
+    pub scale: f32,
+    /// That monitor's whole size and its work area, device pixels: `[x, y, width, height]`.
+    pub screen: [i32; 4],
+    pub work: [i32; 4],
+    /// The window as it is seen (without its invisible resize borders); `None` when there is no window to go by.
+    pub window: Option<[i32; 4]>,
+}
+
+/// The place of `owner`'s top window. With no window to go by (none given, a hidden or tiny helper window, a minimized one) the
+/// window in front stands in for it when `owner` is none, else the monitor under the pointer.
+pub fn owner_place(owner: isize) -> Option<OwnerPlace> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible};
+    let seen = |h: HWND| -> Option<RECT> {
+        unsafe {
+            if h.is_invalid() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                return None;
+            }
+            let mut r = RECT::default();
+            if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+                GetWindowRect(h, &mut r).ok()?;
+            }
+            (r.right - r.left >= 200 && r.bottom - r.top >= 120).then_some(r)
+        }
+    };
+    unsafe {
+        let asked = if owner != 0 { HWND(owner as *mut _) } else { GetForegroundWindow() };
+        let root = if asked.is_invalid() { asked } else { GetAncestor(asked, GA_ROOT) };
+        let found = seen(root).map(|r| (root, r));
+        let monitor = match found {
+            Some((h, _)) => MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST),
+            None => {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST)
+            }
+        };
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let xywh = |r: RECT| [r.left, r.top, r.right - r.left, r.bottom - r.top];
+        Some(OwnerPlace {
+            monitor: monitor.0 as isize,
+            scale: dx.max(1) as f32 / 96.0,
+            screen: xywh(info.rcMonitor),
+            work: xywh(info.rcWork),
+            window: found.map(|(_, r)| xywh(r)),
+        })
+    }
+}
+
+/// The program of the window `hwnd` (of any process).
+pub fn exe_of_window(hwnd: isize) -> Option<std::path::PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) };
+    (pid != 0).then(|| crate::switcher::source::exe_of(pid)).flatten()
+}
+
+/// Whether the left button went down just now (since the last call, `was_down` keeps that) on the window `owner` is part of, while
+/// not on `dialog`: the user clicked the app that a dialog holds shut. The caller then looks whether the click took the front.
+pub fn click_on_blocked_app(dialog: isize, owner: isize, was_down: &mut bool) -> bool {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetCursorPos, GetWindowRect};
+    let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+    let pressed = down && !*was_down;
+    *was_down = down;
+    if !pressed {
+        return false;
+    }
+    let inside = |h: HWND, p: POINT| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(h, &mut r) }.is_ok() && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+    };
+    let mut p = POINT::default();
+    if unsafe { GetCursorPos(&mut p) }.is_err() || inside(HWND(dialog as *mut _), p) {
+        return false;
+    }
+    let root = unsafe { GetAncestor(HWND(owner as *mut _), GA_ROOT) };
+    !root.is_invalid() && inside(root, p)
+}
+
+/// Colours the thin border Windows 11 draws round a window (the one a dialog's edge is, and its round corners follow).
+pub fn set_border_color(hwnd: isize, r: u8, g: u8, b: u8) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute};
+    let colorref: u32 = u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16;
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_BORDER_COLOR, &colorref as *const _ as _, std::mem::size_of::<u32>() as u32);
+    }
+}
+
 /// Makes `owner` (a window of another process, possibly) the owner of `hwnd`: it stays above
 /// it and minimizes with it, like the owner's own dialog.
 pub fn set_owner(hwnd: isize, owner: isize) {
@@ -268,30 +372,27 @@ pub fn close_start_menu() {
     }
 }
 
-/// A click being made on a window's title bar ([`aim_at_title_bar`]): where, and what to put back after it.
-#[derive(Clone, Copy, Debug)]
-pub struct Aim {
-    at: (i32, i32),
-    pointer: (i32, i32),
-    was_on_top: bool,
-}
-
-/// The first half of a click on an empty stretch of `hwnd`'s title bar, made as the user would: the one way a window comes to
-/// the front over Windows' Start menu, which no program may take the front from by asking (asking only flashed the taskbar
-/// button). The window is raised and the pointer moved to the `n`th of the usual empty spots that is this window's own. None when
-/// none is (another window lies over them).
-pub fn aim_at_title_bar(hwnd: isize, n: usize) -> Option<Aim> {
+/// A click on an empty stretch of `hwnd`'s title bar, made as the user would: the one way a window comes to the front over
+/// Windows' Start menu, which no program may take the front from by asking (asking only flashed the taskbar button). The move
+/// there, the press, the release and the move back go to Windows as one piece of input, so the pointer is not seen to leave its
+/// place and the user's own movements do not come between. The window is raised for it (kept on top until [`end_click`]) and
+/// the `n`th of the usual empty spots that is this window's own is used. Some(whether it was on top before) when the click was
+/// made, None when no spot shows (another window lies over them).
+pub fn click_title_bar(hwnd: isize, n: usize) -> Option<bool> {
     use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetWindowLongW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos, SetWindowPos,
-        WS_EX_TOPMOST, WindowFromPoint,
+        GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetSystemMetrics, GetWindowLongW, GetWindowRect, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST, WindowFromPoint,
     };
     let h = HWND(hwnd as *mut _);
-    let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     unsafe {
         let was_on_top = GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
-        let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, still);
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         let mut r = RECT::default();
         let spots: Vec<POINT> = GetWindowRect(h, &mut r).ok().map_or_else(Vec::new, |()| {
             let s = GetDpiForWindow(h).max(96) as f32 / 96.0;
@@ -307,53 +408,35 @@ pub fn aim_at_title_bar(hwnd: isize, n: usize) -> Option<Aim> {
                 })
                 .collect()
         });
-        if spots.is_empty() {
-            if !was_on_top {
-                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, still);
-            }
+        let mut back = POINT::default();
+        if spots.is_empty() || GetCursorPos(&mut back).is_err() {
+            end_click(hwnd, was_on_top);
             return None;
         }
         let p = spots[n % spots.len()];
-        let mut back = POINT::default();
-        let _ = GetCursorPos(&mut back);
-        let _ = SetCursorPos(p.x, p.y);
-        Some(Aim { at: (p.x, p.y), pointer: (back.x, back.y), was_on_top })
-    }
-}
-
-/// The click itself, once the window has seen the pointer: made when the spot is bare caption (with `anywhere`, also when the
-/// window does not say so). Whether it was made.
-pub fn click_aim(hwnd: isize, aim: &Aim, anywhere: bool) -> bool {
-    use windows::Win32::Foundation::{HWND, LPARAM, POINT};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput};
-    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetCursorPos, GetSystemMetrics, HTCAPTION, SM_SWAPBUTTON, SendMessageW, WM_NCHITTEST, WindowFromPoint};
-    let (x, y) = aim.at;
-    let at = ((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff);
-    unsafe {
-        // (not when the user has moved the pointer meanwhile, or something has come over the spot: the click would go elsewhere)
-        let mut now = POINT::default();
-        let h = HWND(hwnd as *mut _);
-        if GetCursorPos(&mut now).is_err() || (now.x, now.y) != (x, y) || GetAncestor(WindowFromPoint(now), GA_ROOT) != h {
-            return false;
-        }
-        let caption = SendMessageW(h, WM_NCHITTEST, None, Some(LPARAM(at as i32 as isize))).0 == HTCAPTION as isize;
-        if !caption && !anywhere {
-            return false;
-        }
+        // (absolute input is in 65536ths of the whole desktop; rounded up, so that it comes back to the same pixel)
+        let (left, top) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        let (w, hgt) = (GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as i64, GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as i64);
+        let unit = |v: i32, from: i32, size: i64| (((v - from) as i64 * 65536 + size - 1) / size) as i32;
+        let mouse = |dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, dwFlags: flags, ..Default::default() } } };
+        let go = |p: POINT| mouse(unit(p.x, left, w), unit(p.y, top, hgt), MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
         // (with the buttons swapped the main button is the right one)
         let (down, up) = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) } else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
-        let button = |flags: MOUSE_EVENT_FLAGS| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } } };
-        SendInput(&[button(down), button(up)], std::mem::size_of::<INPUT>() as i32) == 2
+        let all = [go(p), mouse(0, 0, down), mouse(0, 0, up), go(back)];
+        if SendInput(&all, std::mem::size_of::<INPUT>() as i32) != all.len() as u32 {
+            end_click(hwnd, was_on_top);
+            return None;
+        }
+        Some(was_on_top)
     }
 }
 
-/// Once the click has been handled: the pointer goes back, and the window is no longer kept on top.
-pub fn after_click(hwnd: isize, aim: Aim) {
+/// Once the click has been handled: the window is no longer kept on top (unless it was before).
+pub fn end_click(hwnd: isize, was_on_top: bool) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos, SetWindowPos};
-    unsafe {
-        let _ = SetCursorPos(aim.pointer.0, aim.pointer.1);
-        if !aim.was_on_top {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+    if !was_on_top {
+        unsafe {
             let _ = SetWindowPos(HWND(hwnd as *mut _), Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }

@@ -861,6 +861,12 @@ pub struct FolderView {
     first_click: Option<FirstClick>,
     /// Counts the listings shown (every `load`): a click belongs to the listing it was made in.
     load_serial: u64,
+    /// Stephen's patch: in an Open / Save dialog, where each shortcut to a folder in the listing leads (by its name, lower case),
+    /// and the listing (its serial and size) they were last read for.
+    link_folders: std::collections::HashMap<String, PathBuf>,
+    link_scan: (u64, usize),
+    /// Draws the grid while a picture fades in.
+    reveal_ticker: Option<Task<()>>,
     /// Stephen's patch: the folder the list showed when it last loaded (another one is a navigation), a navigation whose rows have
     /// not been drawn yet, and the entrance of the rows that are (`crate::motion::ListEntrance`).
     nav_last: Option<Location>,
@@ -1091,6 +1097,9 @@ impl FolderView {
             reselect_many: None,
             pending_rename: false,
             picking: false,
+            link_folders: Default::default(),
+            link_scan: (0, 0),
+            reveal_ticker: None,
             home_press: None,
             zoom_acc: 0.0,
             name_hit: false,
@@ -1742,6 +1751,8 @@ impl FolderView {
     fn load(&mut self, cx: &mut Context<Self>) {
         // (another listing: a click made before it is not the first click of a double click in it)
         self.load_serial += 1;
+        self.link_folders.clear();
+        self.filter.folder_links = Default::default();
         // (Stephen's patch: another folder than the last one, by any way: its rows drop in when they are drawn; a refresh of the same
         // folder does not. An entrance under way stops here, and the next one starts from its first frame.)
         let same_search = matches!((self.nav_last.as_ref(), self.location()), (Some(Location::Search { root: a, .. }), Location::Search { root: b, .. }) if a == b);
@@ -3016,7 +3027,22 @@ impl FolderView {
                 s.default_view == crate::settings::DefaultView::Adaptive,
             ),
         };
+        // (Stephen's patch: a folder with no layout of its own takes the sort set for the folders it is under)
+        let mut l = l;
+        if crate::layouts::get(&p, cx).is_none()
+            && let Some(rule) = crate::layouts::sort_rule(&p, cx)
+        {
+            crate::layouts::with_sort(&mut l, rule);
+        }
         self.apply_layout_values(l, adaptive, cx);
+    }
+
+    /// Stephen's patch: the Sort menu's "Apply to all subfolders": this folder's sort for it and everything under it.
+    pub(crate) fn apply_sort_to_subfolders(&mut self, cx: &mut Context<Self>) {
+        let Location::Path(p) = self.location().clone() else { return };
+        let l = self.layout_now();
+        crate::layouts::set(&p, l, cx);
+        crate::layouts::apply_sort_under(&p, l, cx);
     }
 
     fn apply_layout_values(&mut self, l: crate::layouts::FolderLayout, adaptive: bool, cx: &mut Context<Self>) {
@@ -3884,13 +3910,45 @@ impl FolderView {
         let is_thumb = icons::has_thumbnail(e);
         // (Stephen's patch) a picture or video whose thumbnail is being made: its placeholder, with a quiet shimmer over its box; one
         // that has just come: it fades in and settles from 92 % over its placeholder, which fades out under it (`crate::motion`)
-        let (revealed, making) = if is_thumb && thumbs_on { self.images.read(cx).last_reveal() } else { (None, false) };
+        // (in the Windows look a folder too: its preview comes over the plain folder)
+        let windows_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme && !crate::settings::own_glyphs();
+        let (revealed, making) = if (is_thumb || (windows_look && e.is_dir())) && thumbs_on { self.images.read(cx).last_reveal() } else { (None, false) };
         let reveal = crate::motion::thumb_reveal(revealed);
         if reveal.is_some() {
-            window.request_animation_frame();
+            // (drawn by a timer: a frame asked for while drawing did not come, and the picture swapped in at once)
+            crate::motion::drive(&mut self.reveal_ticker, crate::motion::THUMB_IN, cx);
         }
+        // (Stephen's patch, Windows look: until its own picture is there an item has Windows' plain folder, or its file type's
+        // icon, which the picture then fades in over)
+        let plain: Option<Arc<RenderImage>> = if windows_look && (thumb.is_none() || reveal.is_some()) {
+            let ph = if e.is_dir() { rf_core::Entry::new(&e.name, rf_core::EntryKind::Dir, 0, 0, 0, 0x10) } else { e.clone() };
+            let dir = self.parent_of(ei).map(|d| d.to_path_buf());
+            dir.and_then(|d| self.images.update(cx, |c, cx| c.icon_sized(&d, &ph, thumb_px, cx)))
+        } else {
+            None
+        };
         let placeholder = |opacity: f32| Icon::new(icons::icon_for(cat)).size(visual_px * 0.6).text_color(theme::kind_color(cat, p.dark).opacity(opacity));
         let (visual, drawn_px): (AnyElement, Pixels) = match (thumb, reveal) {
+            (Some(im), Some((o, _, _))) if windows_look => {
+                let o = crate::motion::ease_point(o.clamp(0., 1.));
+                (
+                    div()
+                        .relative()
+                        .size(visual_px)
+                        .children(plain.map(|under| div().absolute().inset_0().opacity(1. - o * o).child(img(under).size(visual_px).object_fit(ObjectFit::Contain))))
+                        .child(div().absolute().inset_0().opacity(o).child(img(im).size(visual_px).object_fit(ObjectFit::Contain).when(is_thumb, |i| i.rounded(px(4.)))))
+                        .into_any_element(),
+                    visual_px,
+                )
+            }
+            (None, _) if windows_look => (
+                match plain {
+                    Some(under) => img(under).size(visual_px).object_fit(ObjectFit::Contain).into_any_element(),
+                    // (the plain icon itself is a moment away the first time: the box waits for it, no other picture)
+                    None => div().size(visual_px).into_any_element(),
+                },
+                visual_px,
+            ),
             (Some(im), Some((o, scale, under))) => (
                 div()
                     .relative()
@@ -4780,7 +4838,16 @@ impl FolderView {
     pub fn selection_with_kind(&self) -> Vec<(PathBuf, bool)> {
         let mut v: Vec<u32> = self.selected.iter().copied().collect();
         v.sort_unstable();
-        v.into_iter().filter_map(|i| self.path_of(i).map(|p| (p, self.entries[i as usize].is_dir()))).collect()
+        v.into_iter()
+            .filter_map(|i| {
+                let e = &self.entries[i as usize];
+                // (in an Open / Save dialog a shortcut to a folder is that folder: Stephen's patch)
+                if let Some(to) = self.picking.then(|| self.link_folders.get(&e.name.to_lowercase())).flatten() {
+                    return Some((to.clone(), true));
+                }
+                self.path_of(i).map(|p| (p, e.is_dir()))
+            })
+            .collect()
     }
 
     pub fn item_count(&self) -> usize {
@@ -5061,12 +5128,45 @@ impl FolderView {
     /// when picking a folder), and opening a file picks it.
     pub(crate) fn set_picking(&mut self, patterns: String, folders_only: bool, cx: &mut Context<Self>) {
         self.picking = true;
-        if self.filter.patterns != patterns || self.filter.folders_only != folders_only {
+        if self.filter.patterns != patterns || self.filter.folders_only != folders_only || !self.filter.only_folder_links {
+            self.filter.only_folder_links = true;
             self.filter.patterns = patterns;
             self.filter.folders_only = folders_only;
             self.rebuild_visible();
             cx.notify();
         }
+    }
+
+    /// Stephen's patch: reads where the listing's shortcuts lead (off the UI thread); those to folders then show in the dialog
+    /// and open as folders. Asked at each draw, done once for each listing.
+    fn find_folder_links(&mut self, cx: &mut Context<Self>) {
+        let key = (self.load_serial, self.entries.len());
+        if self.link_scan == key {
+            return;
+        }
+        self.link_scan = key;
+        let links: Vec<(String, PathBuf)> = (0..self.entries.len() as u32)
+            .filter(|&i| !self.entries[i as usize].is_dir() && &*self.entries[i as usize].ext == "lnk")
+            .filter_map(|i| self.path_of(i).map(|p| (self.entries[i as usize].name.to_lowercase(), p)))
+            .collect();
+        if links.is_empty() {
+            return;
+        }
+        let serial = self.load_serial;
+        cx.spawn(async move |this, cx| {
+            let found: std::collections::HashMap<String, PathBuf> =
+                cx.background_executor().spawn(async move { links.into_iter().filter_map(|(name, link)| shortcut_folder(&link).map(|to| (name, to))).collect() }).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.load_serial != serial || v.link_folders == found {
+                    return;
+                }
+                v.filter.folder_links = Arc::new(found.keys().cloned().collect());
+                v.link_folders = found;
+                v.rebuild_visible();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn request_rename(&mut self) {
@@ -5182,6 +5282,17 @@ impl FolderView {
             } else {
                 self.navigate(Location::Path(path), cx);
             }
+        } else if self.picking && is_lnk(&path) {
+            // (a shortcut to a folder opens that folder here; any other shortcut is picked as before)
+            cx.spawn(async move |this, cx| {
+                let link = path.clone();
+                let folder = cx.background_executor().spawn(async move { shortcut_folder(&link) }).await;
+                let _ = this.update(cx, |this, cx| match folder {
+                    Some(dir) => this.navigate(Location::Path(dir), cx),
+                    None => cx.emit(FolderEvent::Picked(vec![path])),
+                });
+            })
+            .detach();
         } else if self.picking {
             cx.emit(FolderEvent::Picked(vec![path]));
         } else if is_lnk(&path) {
@@ -7454,6 +7565,9 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
 
 impl Render for FolderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.picking {
+            self.find_folder_links(cx);
+        }
         // an unfinished download's progress on its icon moves on: drawn again in a moment while one is shown
         if self.parts_shown.replace(false) && !self.part_tick {
             self.part_tick = true;

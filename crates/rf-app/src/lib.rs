@@ -439,7 +439,7 @@ pub(crate) fn bring_forward(hwnd: isize, cx: &mut App) -> rf_win::switcher::acti
     rf_win::switcher::activate::Outcome::Flashed
 }
 
-/// Brings `hwnd` to the front over the Start menu with a click on its title bar ([`rf_win::window::aim_at_title_bar`]); a few
+/// Brings `hwnd` to the front over the Start menu with a click on its title bar ([`rf_win::window::click_title_bar`]); a few
 /// tries, then at least the menu is closed.
 fn click_forward(hwnd: isize, cx: &mut App) {
     let wait = std::time::Duration::from_millis(60);
@@ -447,22 +447,16 @@ fn click_forward(hwnd: isize, cx: &mut App) {
         for i in 0..6 {
             // (the window has drawn)
             cx.background_executor().timer(wait).await;
-            let Some(aim) = rf_win::window::aim_at_title_bar(hwnd, i) else {
-                if rf_win::handover::tracing() {
-                    rf_win::handover::trace(&format!("first: try {i}: no spot of window {hwnd:#x} shows"));
-                }
+            let Some(was_on_top) = rf_win::window::click_title_bar(hwnd, i) else {
                 rf_win::window::close_start_menu();
                 continue;
             };
-            // (it has seen the pointer, which says what the spot is; after a few tries it is clicked whatever it says)
+            // (the click has been handled)
             cx.background_executor().timer(wait).await;
-            let clicked = rf_win::window::click_aim(hwnd, &aim, i >= 3);
-            cx.background_executor().timer(wait).await;
-            rf_win::window::after_click(hwnd, aim);
+            rf_win::window::end_click(hwnd, was_on_top);
             let front = rf_win::window::is_foreground(hwnd);
             if rf_win::handover::tracing() {
-                let start = rf_win::window::start_menu_in_front();
-                rf_win::handover::trace(&format!("first: try {i} on window {hwnd:#x}: {aim:?} clicked {clicked}, in front {front}, start menu in front {start}"));
+                rf_win::handover::trace(&format!("first: try {i} on window {hwnd:#x}: in front {front}"));
             }
             if front {
                 return;

@@ -1175,6 +1175,7 @@ impl FolderView {
                 v.extend(order_items(&me, self.sort));
                 if !cx.global::<crate::settings::Settings>().sync_layout && matches!(self.location(), Location::Path(_)) {
                     v.push(Item::Separator);
+                    v.push(Item::action(crate::i18n::t("Apply to all subfolders"), icon(L::FolderTree), act(&me, |v, _, cx| v.apply_sort_to_subfolders(cx))));
                     v.push(Item::action(t!("Tüm klasörler için varsayılan yap"), icon(L::CopyCheck), act(&me, |v, _, cx| v.make_layout_default(cx))));
                 }
                 v

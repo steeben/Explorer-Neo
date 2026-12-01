@@ -101,6 +101,12 @@ pub struct Filter {
     pub patterns: String,
     /// Open/Save dialog picking a folder: files are hidden.
     pub folders_only: bool,
+    /// Open/Save dialog: the names (lower case) of the shortcuts to folders. They stand for folders, so they show whatever the
+    /// file type and when a folder is picked, as in Windows' dialogs (Stephen's patch).
+    pub folder_links: std::sync::Arc<std::collections::BTreeSet<String>>,
+    /// Open/Save dialog: of the shortcuts only those to folders show, unless the file type asks for "*.lnk" by name (Stephen's
+    /// patch).
+    pub only_folder_links: bool,
 }
 
 impl Filter {
@@ -111,8 +117,13 @@ impl Filter {
         if !self.show_system && e.is_system() && e.is_hidden() {
             return false;
         }
-        if !e.is_dir() && (self.folders_only || (!self.patterns.is_empty() && !matches_patterns(&self.patterns, &e.name))) {
-            return false;
+        if !e.is_dir() && (self.folder_links.is_empty() || !self.folder_links.contains(&e.name.to_lowercase())) {
+            if self.folders_only || (!self.patterns.is_empty() && !matches_patterns(&self.patterns, &e.name)) {
+                return false;
+            }
+            if self.only_folder_links && &*e.ext == "lnk" && !self.patterns.split(';').any(|p| p.trim().eq_ignore_ascii_case("*.lnk")) {
+                return false;
+            }
         }
         // the shown (localized) name or the real one: "İndir" and "Down" both find Downloads
         // (a query with * or ? is a pattern, as it is once Enter sends it to the subfolder search: "*.pdf" typed in the search box
@@ -199,6 +210,24 @@ mod fold_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shortcut_to_a_folder_shows_in_a_dialog() {
+        let link = Entry::new("Work.lnk", EntryKind::File, 1, 0, 0, 0x20);
+        let other = Entry::new("Setup.lnk", EntryKind::File, 1, 0, 0, 0x20);
+        let links = std::sync::Arc::new(std::collections::BTreeSet::from(["work.lnk".to_string()]));
+        for f in [
+            Filter { patterns: "*.png".into(), folder_links: links.clone(), ..Default::default() },
+            Filter { folders_only: true, folder_links: links.clone(), ..Default::default() },
+        ] {
+            assert!(f.accepts(&link) && !f.accepts(&other));
+        }
+        // "All files": other shortcuts stay out, unless shortcuts are asked for by name
+        let all = Filter { patterns: "*.*".into(), only_folder_links: true, folder_links: links.clone(), ..Default::default() };
+        assert!(all.accepts(&link) && !all.accepts(&other));
+        let named = Filter { patterns: "*.exe;*.lnk".into(), only_folder_links: true, folder_links: links, ..Default::default() };
+        assert!(named.accepts(&other));
+    }
 
     #[test]
     fn ext_parsing() {

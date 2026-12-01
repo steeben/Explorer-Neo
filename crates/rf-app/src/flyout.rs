@@ -43,6 +43,7 @@ pub fn is_open(cx: &App) -> bool {
 pub fn close(cx: &mut App) {
     if let Some(w) = host(cx).window.take() {
         gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+        cx.refresh_windows();
         // (Stephen's patch: its content fades out first, then the window goes)
         if crate::motion::enabled()
             && let Some(view) = w.downcast::<FlyoutView>()
@@ -124,7 +125,7 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
                 crate::glass::keep_out_of_capture(h.hwnd.get());
                 // (Stephen's patch: the main window's corners, not the small ones of a menu)
                 if !explorer_style && !liquid {
-                    rf_win::window::set_round_corners(h.hwnd.get());
+                    crate::theme::round_popup_corners(h.hwnd.get(), cx);
                 }
             }
         }

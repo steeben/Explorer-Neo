@@ -2124,6 +2124,7 @@ pub fn sync_popup(ops: &Entity<Ops>, cx: &mut App) {
         (false, Some(h)) => {
             gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
             cx.set_global(ScPopup(None));
+            cx.refresh_windows();
             // (Stephen's patch: its content fades out first, then the window goes)
             if crate::motion::enabled()
                 && let Some(view) = h.downcast::<ScView>()
@@ -2190,7 +2191,7 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
                 crate::glass::keep_out_of_capture(h.hwnd.get());
                 // (Stephen's patch: the main window's corners, not the small ones of a menu)
                 if !explorer_style {
-                    rf_win::window::set_round_corners(h.hwnd.get());
+                    crate::theme::round_popup_corners(h.hwnd.get(), cx);
                 }
             }
         }

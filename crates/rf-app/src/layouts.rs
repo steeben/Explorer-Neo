@@ -3,7 +3,7 @@
 //! `%APPDATA%\rustyfiles\layouts.json`, written in the background after a change.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -124,6 +124,41 @@ pub fn get(path: &Path, cx: &mut App) -> Option<FolderLayout> {
     store(cx).map.get(&key(path)).copied()
 }
 
+/// Stephen's patch: "Apply to all subfolders" (the Sort menu). The rule is kept under this mark and the folder's key.
+const UNDER: &str = "*under*";
+
+/// `layout`'s sort (the key, its direction, folders or files first) for `root` and every folder under it: the folders remembered
+/// there take it now, rules set lower down are dropped, and a folder met later takes it too (until it is sorted otherwise).
+pub fn apply_sort_under(root: &Path, layout: FolderLayout, cx: &mut App) {
+    let root_key = key(root);
+    sort_under(&mut store(cx).map, &root_key, layout);
+    set(&PathBuf::from(format!("{UNDER}{root_key}")), layout, cx);
+}
+
+fn sort_under(map: &mut HashMap<String, FolderLayout>, root_key: &str, from: FolderLayout) {
+    let below = format!("{root_key}\\");
+    map.retain(|k, _| !k.strip_prefix(UNDER).is_some_and(|r| r.starts_with(&below)));
+    for (k, l) in map.iter_mut() {
+        if k == root_key || k.starts_with(&below) {
+            with_sort(l, from);
+        }
+    }
+}
+
+/// `l` sorted as `from` is; its view and sizes stay.
+pub fn with_sort(l: &mut FolderLayout, from: FolderLayout) {
+    l.sort = from.sort;
+    l.desc = from.desc;
+    l.dirs_first = from.dirs_first;
+    l.files_first = from.files_first;
+}
+
+/// The sort set for the folders under the nearest of `path` and the folders above it, if any.
+pub fn sort_rule(path: &Path, cx: &mut App) -> Option<FolderLayout> {
+    let map = &store(cx).map;
+    path.ancestors().find_map(|a| map.get(&format!("{UNDER}{}", key(a))).copied())
+}
+
 pub fn set(path: &Path, layout: FolderLayout, cx: &mut App) {
     let s = store(cx);
     if s.map.get(&key(path)) == Some(&layout) {
@@ -201,6 +236,21 @@ mod tests {
         #[serde(default = "default_grid")]
         grid_size: u8,
         group: u8,
+    }
+
+    #[test]
+    fn a_sort_applies_to_the_folders_under_one() {
+        let mut map = HashMap::from([
+            (r"c:\a".to_string(), layout(SortKey::Name)),
+            (r"c:\a\b".to_string(), layout(SortKey::Name)),
+            (r"c:\ab".to_string(), layout(SortKey::Name)),
+            (r"*under*c:\a\b".to_string(), layout(SortKey::Type)),
+        ]);
+        super::sort_under(&mut map, r"c:\a", layout(SortKey::Size));
+        assert_eq!(map[r"c:\a"].sort, SortKey::Size);
+        assert_eq!(map[r"c:\a\b"].sort, SortKey::Size);
+        assert_eq!(map[r"c:\ab"].sort, SortKey::Name);
+        assert!(!map.contains_key(r"*under*c:\a\b"));
     }
 
     #[test]

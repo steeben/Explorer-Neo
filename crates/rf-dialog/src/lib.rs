@@ -158,6 +158,59 @@ mod com {
         }
     }
 
+    /// Stephen's patch: the window of this program that the dialog belongs to, for an app that gives none (Discord passes NULL): the
+    /// window in front when it is ours, else the program's topmost visible window with no owner. Windows' own dialog with no owner
+    /// leaves the app clickable; the picker disables this one while it is open.
+    fn app_window() -> Option<HWND> {
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+            IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+        };
+        let me = std::process::id();
+        let ours = |h: HWND| {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            pid == me
+        };
+        let usable = |h: HWND| unsafe {
+            let mut r = RECT::default();
+            !h.is_invalid()
+                && IsWindowVisible(h).as_bool()
+                && !IsIconic(h).as_bool()
+                && GetWindowRect(h, &mut r).is_ok()
+                && r.right - r.left >= 200
+                && r.bottom - r.top >= 120
+                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+        };
+        unsafe {
+            let front = GetForegroundWindow();
+            if !front.is_invalid() && ours(front) {
+                let root = GetAncestor(front, GA_ROOT);
+                if usable(root) {
+                    return Some(root);
+                }
+            }
+            struct Search<'a> {
+                found: Option<HWND>,
+                test: &'a dyn Fn(HWND) -> bool,
+            }
+            unsafe extern "system" fn each(h: HWND, l: LPARAM) -> WBOOL {
+                let s = unsafe { &mut *(l.0 as *mut Search) };
+                let unowned = unsafe { GetWindow(h, GW_OWNER) }.map_or(true, |o| o.is_invalid());
+                if unowned && (s.test)(h) {
+                    s.found = Some(h);
+                    return WBOOL(0);
+                }
+                WBOOL(1)
+            }
+            let test = |h: HWND| ours(h) && usable(h);
+            let mut search = Search { found: None, test: &test };
+            let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize));
+            search.found
+        }
+    }
+
     fn exe_name() -> String {
         std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
     }
@@ -293,6 +346,22 @@ mod com {
                 crate::log(&format!("show: Windows' dialog (customized={})", self.st.borrow().customized));
                 return unsafe { self.real.Show(Some(owner)) };
             }
+            // (Stephen's patch: an app that names no window gets its own front window as the owner)
+            let owner = if owner.is_invalid() {
+                let found = app_window();
+                crate::log(&format!("show: no owner given, the app's window {:?}", found.map(|h| h.0)));
+                found.unwrap_or(owner)
+            } else {
+                owner
+            };
+            // (and the top window that owner is part of: Teams names the web view inside its window, and only that was held shut)
+            let owner = if owner.is_invalid() {
+                owner
+            } else {
+                use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor};
+                let top = unsafe { GetAncestor(owner, GA_ROOTOWNER) };
+                if top.is_invalid() { owner } else { top }
+            };
             let folder_label = self.folder_label();
             let mut req = self.request(owner);
             if !folder_label.is_empty() {
