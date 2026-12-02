@@ -979,6 +979,41 @@ mod com {
             assert!(dialog.cast::<IFileDialog2>().is_ok() && dialog.cast::<windows::Win32::System::Ole::IObjectWithSite>().is_ok());
         }
 
+        /// A packaged app's picker host asks the dialog for an interface only Windows' dialog has: it gets Windows' (which is what
+        /// the host then drives), and the interfaces the object has itself go on working.
+        #[test]
+        fn an_interface_only_windows_dialog_has_is_passed_on() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let ours = Dialog::new(true).unwrap();
+            let real = ours.real.clone();
+            let obj: IUnknown = ours.into();
+            // IServiceProvider: the dialog is a service provider, our object is not
+            let provider = GUID::from_u128(0x6d5140c1_7436_11ce_8034_00aa006009fa);
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let before = unsafe { obj.query(&provider, &mut out) };
+            if !out.is_null() {
+                drop(unsafe { IUnknown::from_raw(out) });
+            }
+            assert!(before.is_err(), "the wrapper has no IServiceProvider of its own");
+            unsafe { super::pass_on_unknown::install(&obj, &real) };
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let after = unsafe { obj.query(&provider, &mut out) };
+            let theirs = unsafe { real.query(&provider, &mut std::ptr::null_mut()) };
+            assert_eq!(after.is_ok(), theirs.is_ok(), "the answer is Windows' dialog's: {after:?} vs {theirs:?}");
+            if !out.is_null() {
+                drop(unsafe { IUnknown::from_raw(out) });
+            }
+            // an interface the object has still answers, from any of the interfaces
+            let save = obj.cast::<IFileSaveDialog>().unwrap();
+            let file = save.cast::<IFileDialog>().unwrap();
+            unsafe { file.SetFileName(w!("a.txt")).unwrap() };
+            assert_eq!(unsafe { file.GetFileName().unwrap().to_string().unwrap() }, "a.txt");
+            assert!(file.cast::<IOleWindow>().is_ok());
+            assert!(file.cast::<IFileDialogCustomize>().is_ok());
+        }
+
         #[test]
         fn a_wpf_app_reads_the_picked_path_in_on_file_ok() {
             unsafe {
@@ -1007,12 +1042,88 @@ mod com {
     }
 
     /// Apps that get Windows' own dialog object, untouched (not wrapped), whatever they do with it.
-    /// * PickerHost.exe shows the dialog for packaged apps' FileSavePicker / FileOpenPicker (Snipping Tool's Save as). It drives
-    ///   Windows' dialog through a private interface ({9EA5491C-89C8-4BEF-93D3-7F665FB82A33}) we can't pass on, and fails the pick
-    ///   without it.
     /// * SLDWORKS.exe: SolidWorks' "Save as PDF" failed with the wrapper in between, although Windows' dialog itself was shown (it adds
     ///   its own controls) (issue 163: "Corrupts the ability of my CAD software from being able to save a drawing as a pdf").
-    const UNTOUCHED: [&str; 2] = ["PickerHost.exe", "SLDWORKS.exe"];
+    /// * PickerHost.exe (packaged apps' FileSavePicker / FileOpenPicker: Snipping Tool, Photos) is one too, unless the wrapper is on
+    ///   for it (`packaged_wrapped`): it drives Windows' dialog through a private interface ({9EA5491C-89C8-4BEF-93D3-7F665FB82A33})
+    ///   that the wrapper hands on to Windows' own dialog (`pass_on_unknown`).
+    const UNTOUCHED: [&str; 1] = ["SLDWORKS.exe"];
+
+    /// Stephen's patch: whether packaged apps' pickers (PickerHost.exe) get our dialog. On unless the file
+    /// `%LOCALAPPDATA%\rustyfiles\no-packaged-dialog` exists (the way back to Windows' own dialog for them).
+    fn packaged_wrapped() -> bool {
+        std::env::var_os("LOCALAPPDATA").is_none_or(|b| !std::path::PathBuf::from(b).join("rustyfiles").join("no-packaged-dialog").exists())
+    }
+
+    /// Stephen's patch: our dialog object answers an interface it does not have with Windows' own dialog's, if that has it. The
+    /// object is made by `implement`, whose QueryInterface says no to what it does not know; each interface's table is copied with
+    /// its first entry (QueryInterface) replaced by `forward_query`.
+    mod pass_on_unknown {
+        use super::*;
+        use std::sync::Mutex;
+
+        struct Real(IFileDialog);
+        unsafe impl Send for Real {}
+
+        /// (the copied table, the original table) of each interface we changed, and (the object, Windows' dialog) of each object.
+        static TABLES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+        static OBJECTS: Mutex<Vec<(usize, Real)>> = Mutex::new(Vec::new());
+
+        type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+
+        unsafe fn change<I: Interface>(object: &IUnknown, slots: usize) {
+            let Ok(face) = object.cast::<I>() else { return };
+            let at = Interface::as_raw(&face) as *mut usize;
+            // (the interface pointer points at the object's field that holds its table's address)
+            let original = unsafe { *at } as *const usize;
+            if TABLES.lock().unwrap().iter().any(|(copy, _)| *copy == original as usize) {
+                return;
+            }
+            let copy: &'static mut [usize] = Box::leak(unsafe { std::slice::from_raw_parts(original, slots) }.to_vec().into_boxed_slice());
+            copy[0] = forward_query as *const () as usize;
+            TABLES.lock().unwrap().push((copy.as_ptr() as usize, original as usize));
+            unsafe { *at = copy.as_ptr() as usize };
+        }
+
+        pub unsafe fn install(object: &IUnknown, real: &IFileDialog) {
+            use windows::Win32::UI::Shell::{IFileDialog2_Vtbl, IFileDialogCustomize_Vtbl, IFileOpenDialog_Vtbl, IFileSaveDialog_Vtbl};
+            use windows::Win32::System::Ole::{IObjectWithSite_Vtbl, IOleWindow_Vtbl};
+            let slots = |bytes: usize| bytes / std::mem::size_of::<usize>();
+            OBJECTS.lock().unwrap().push((Interface::as_raw(object) as usize, Real(real.clone())));
+            unsafe {
+                change::<IFileOpenDialog>(object, slots(std::mem::size_of::<IFileOpenDialog_Vtbl>()));
+                change::<IFileSaveDialog>(object, slots(std::mem::size_of::<IFileSaveDialog_Vtbl>()));
+                change::<IFileDialog2>(object, slots(std::mem::size_of::<IFileDialog2_Vtbl>()));
+                change::<IFileDialogCustomize>(object, slots(std::mem::size_of::<IFileDialogCustomize_Vtbl>()));
+                change::<IOleWindow>(object, slots(std::mem::size_of::<IOleWindow_Vtbl>()));
+                change::<windows::Win32::System::Ole::IObjectWithSite>(object, slots(std::mem::size_of::<IObjectWithSite_Vtbl>()));
+                change::<IUnknown>(object, 3);
+            }
+        }
+
+        unsafe extern "system" fn forward_query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+            let copy = unsafe { *(this as *const usize) };
+            let original = TABLES.lock().unwrap().iter().find(|(c, _)| *c == copy).map(|(_, o)| *o);
+            let Some(original) = original else { return E_NOINTERFACE };
+            let query: Query = unsafe { std::mem::transmute(*(original as *const usize)) };
+            let hr = unsafe { query(this, iid, out) };
+            if hr != E_NOINTERFACE || iid.is_null() || out.is_null() {
+                return hr;
+            }
+            // not ours: the object's identity says which Windows' dialog stands behind it
+            let mut id: *mut c_void = std::ptr::null_mut();
+            if unsafe { query(this, &IUnknown::IID, &mut id) }.is_err() || id.is_null() {
+                return hr;
+            }
+            let identity = unsafe { IUnknown::from_raw(id) };
+            let real = OBJECTS.lock().unwrap().iter().find(|(o, _)| *o == id as usize).map(|(_, r)| r.0.clone());
+            drop(identity);
+            let Some(real) = real else { return hr };
+            let r = unsafe { real.query(iid, out) };
+            crate::log(&format!("query {:?}: passed on to Windows' dialog, {}", unsafe { *iid }, if r.is_ok() { "it has it" } else { "it has not" }));
+            r
+        }
+    }
 
     #[implement(IClassFactory)]
     struct Factory {
@@ -1033,12 +1144,20 @@ mod com {
             let listed = || {
                 crate::proto::windows_apps_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| crate::proto::windows_app_listed(&t, &exe))
             };
-            if let Some(app) = UNTOUCHED.iter().copied().find(|a| exe.eq_ignore_ascii_case(a)).or_else(|| listed().then_some("listed by the user")) {
+            let packaged = exe.eq_ignore_ascii_case("PickerHost.exe") || std::env::var_os("RF_DIALOG_AS_PICKERHOST").is_some();
+            let plain = UNTOUCHED.iter().copied().find(|a| exe.eq_ignore_ascii_case(a)).or_else(|| (packaged && !packaged_wrapped()).then_some("PickerHost.exe"));
+            if let Some(app) = plain.or_else(|| listed().then_some("listed by the user")) {
                 crate::log(&format!("create: {app}, Windows' dialog"));
                 let real = real_dialog(if self.save { &FileSaveDialog } else { &FileOpenDialog })?;
                 return unsafe { real.query(iid, object).ok() };
             }
-            let unk: IUnknown = Dialog::new(self.save)?.into();
+            let dialog = Dialog::new(self.save)?;
+            let real = dialog.real.clone();
+            let unk: IUnknown = dialog.into();
+            if packaged {
+                crate::log("create: PickerHost.exe, our dialog (unknown interfaces go to Windows')");
+                unsafe { pass_on_unknown::install(&unk, &real) };
+            }
             unsafe { unk.query(iid, object).ok() }
         }
         fn LockServer(&self, _lock: WBOOL) -> Result<()> {

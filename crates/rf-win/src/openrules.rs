@@ -58,7 +58,10 @@ pub fn open(path: &Path) -> anyhow::Result<Opened> {
 /// files in this order, so its Previous and Next walk the folder as the list does (`neighbours`, issue 70).
 pub fn open_in_order(path: &Path, key: rf_core::sort::SortKey, ascending: bool) -> anyhow::Result<Opened> {
     let Some(program) = default_for(path, &rules(), |p| p.is_dir()) else {
-        if crate::neighbours::opens_in_packaged_app(path) {
+        // (Stephen's patch: not a file with a download mark. Windows' launcher, which hands Photos the folder, is a caller Photos does not
+        // trust, and it asks "Is this file from a trusted source?" of such a file; the shell's own way, which Explorer uses, does not
+        // make it ask. Such a file opens through the shell, alone; the rest keep their folder.)
+        if crate::neighbours::opens_in_packaged_app(path) && !has_download_mark(path) {
             match crate::neighbours::launch(path, crate::neighbours::sort_property(key), ascending) {
                 Ok(()) => return Ok(Opened::Default),
                 Err(e) => log::warn!("open {path:?} with its folder: {e:#}; opened alone"),
@@ -77,6 +80,13 @@ pub fn open_in_order(path: &Path, key: rf_core::sort::SortKey, ascending: bool) 
     }
 }
 
+/// Whether Windows marked the file as coming from elsewhere (the Zone.Identifier stream a browser or a chat app leaves on a download).
+fn has_download_mark(path: &Path) -> bool {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    std::fs::metadata(std::path::PathBuf::from(stream)).is_ok()
+}
+
 /// Starts `program` with the file as its argument, in the file's folder (what "Open with" does for a program the user chose).
 pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
     crate::shell::run_program(Path::new(program), &openrules::file_argument(file), file.parent())
@@ -88,6 +98,23 @@ mod tests {
 
     fn rule(exts: &[&str], programs: &[&str], double_click: bool) -> OpenRule {
         OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click }
+    }
+
+    #[test]
+    fn a_file_with_a_download_mark_is_told_from_one_without() {
+        let dir = std::env::temp_dir().join(format!("rf-mark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plain, marked) = (dir.join("a.png"), dir.join("b.png"));
+        std::fs::write(&plain, b"x").unwrap();
+        std::fs::write(&marked, b"x").unwrap();
+        let mut stream = marked.as_os_str().to_os_string();
+        stream.push(":Zone.Identifier");
+        std::fs::write(std::path::PathBuf::from(stream), "[ZoneTransfer]
+ZoneId=3
+").unwrap();
+        assert!(!super::has_download_mark(&plain));
+        assert!(super::has_download_mark(&marked));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

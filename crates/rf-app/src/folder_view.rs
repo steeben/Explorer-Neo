@@ -3361,7 +3361,7 @@ impl FolderView {
         match self.grid_style {
             GridStyle::Tiles => px((GRID_SIZES[self.grid_size as usize].1 - if crate::settings::compact_items() { COMPACT_TILE_SAVE } else { 0. }) * self.grid_stretch),
             GridStyle::Cards => px(CARD_ROW_H),
-            GridStyle::List => px(32.),
+            GridStyle::List => px(36.),
         }
     }
     fn grid_thumb_px(&self) -> u32 {
@@ -4687,27 +4687,31 @@ impl FolderView {
                         let unit = f32::from(self.grid_slices().1);
                         let u0 = ((y0 - pt).max(0.0) / unit) as usize;
                         let u1 = (((y1 - pt) / unit) as usize).min(units.0.len().saturating_sub(1));
-                        let c0 = ((x0 - pl).max(0.0) / cw) as usize;
-                        let c1 = (((x1 - pl) / cw) as usize).min(cols - 1);
-                        for u in u0..=u1 {
-                            if let Some(GridUnit::Tiles { start, len, .. }) = units.0.get(u) {
-                                for c in c0..=c1.min(len - 1) {
-                                    if let Some(&ei) = self.visible.get(start + c) {
-                                        sel.insert(ei);
+                        let tile_w = f32::from(self.grid_tile_w());
+                        if let Some((c0, c1)) = band_cells(x0, x1, pl, cw, tile_w, BAND_INSET, cols - 1) {
+                            for u in u0..=u1 {
+                                if let Some(GridUnit::Tiles { start, len, .. }) = units.0.get(u) {
+                                    for c in c0..=c1.min(len - 1) {
+                                        if let Some(&ei) = self.visible.get(start + c) {
+                                            sel.insert(ei);
+                                        }
                                     }
                                 }
                             }
                         }
                     } else if y1 >= pt && x1 >= pl {
-                        let r0 = ((y0 - pt).max(0.0) / rh) as usize;
-                        let r1 = ((y1 - pt) / rh) as usize;
-                        let c0 = ((x0 - pl).max(0.0) / cw) as usize;
-                        let c1 = (((x1 - pl) / cw) as usize).min(cols - 1);
-                        for r in r0..=r1 {
-                            for c in c0..=c1 {
-                                let vi = r * cols + c;
-                                if vi < n {
-                                    sel.insert(self.visible[vi]);
+                        let (tile_w, tile_h) = (f32::from(self.grid_tile_w()), rh - f32::from(GRID_GAP));
+                        let last_row = n.div_ceil(cols).saturating_sub(1);
+                        if let (Some((c0, c1)), Some((r0, r1))) = (
+                            band_cells(x0, x1, pl, cw, tile_w, BAND_INSET, cols - 1),
+                            band_cells(y0, y1, pt, rh, tile_h, BAND_INSET, last_row),
+                        ) {
+                            for r in r0..=r1 {
+                                for c in c0..=c1 {
+                                    let vi = r * cols + c;
+                                    if vi < n {
+                                        sel.insert(self.visible[vi]);
+                                    }
                                 }
                             }
                         }
@@ -7373,7 +7377,24 @@ fn static_column(
         .child(body)
 }
 
-const GRID_GAP: Pixels = px(4.);
+// (Stephen's patch: 8, it was 4: more room between the tiles; the rows of `GRID_SIZES` are 4 higher by the same)
+const GRID_GAP: Pixels = px(8.);
+/// Stephen's patch: how far inside a tile's edge a selection box must reach to take it (the box took every tile whose whole cell,
+/// gap included, it touched: dragged to the right from the gap beside a tile, it took that tile too).
+const BAND_INSET: f32 = 5.;
+
+/// The cells of a row of `cell`-wide places (each drawn `item` wide, from `start`) that a span `lo..hi` reaches within `inset` of an
+/// item's edges; `None` when it reaches none.
+fn band_cells(lo: f32, hi: f32, start: f32, cell: f32, item: f32, inset: f32, last: usize) -> Option<(usize, usize)> {
+    let a = lo - start - item + inset;
+    let first = if a < 0. { 0 } else { (a / cell).floor() as usize + 1 };
+    let b = hi - start - inset;
+    if b <= 0. {
+        return None;
+    }
+    let end = ((b / cell).ceil() as usize).saturating_sub(1).min(last);
+    (first <= end).then_some((first, end))
+}
 /// The List filled column by column: room above its rows and left of its first column.
 const LIST_PAD_TOP: f32 = 8.;
 const LIST_PAD_LEFT: f32 = 6.;
@@ -7385,7 +7406,7 @@ const LIST_CELL_CHROME: f32 = 8. + 20. + 8. + 8. + 12.;
 const LIST_MEASURE_MOST: usize = 4000;
 /// Grid sizes (Ctrl+= / Ctrl+-): tile width, row height, thumbnail pixels. A row is high enough for the picture and two whole lines
 /// of the name (see `tile_name_room`).
-const GRID_SIZES: [(f32, f32, u32); 5] = [(76., 102., 64), (92., 114., 80), (124., 150., 128), (172., 204., 192), (236., 276., 272)];
+const GRID_SIZES: [(f32, f32, u32); 5] = [(76., 106., 64), (92., 118., 80), (124., 154., 128), (172., 208., 192), (236., 280., 272)];
 /// The height of one line of a tile's name. It is set on the label instead of left to the toolkit's default (1.618 of the text size,
 /// 19.4 px): two such lines were higher than the room under the picture, and the second one was cut in half at the tile's edge
 /// with "Compact items" on (a Discord report).
@@ -7406,7 +7427,7 @@ const CARD_NAME_LINE: f32 = 20.;
 const CARD_FACT_LINE: f32 = 16.;
 const CARD_LINE_GAP: f32 = 2.;
 /// The height of a row of cards, with the gap between rows.
-const CARD_ROW_H: f32 = 88.;
+const CARD_ROW_H: f32 = 92.;
 
 /// The room a card leaves above and below its text when it has all four lines (a file's): what keeps one card's text apart from
 /// the next card's.
@@ -8575,5 +8596,22 @@ mod grid_units_tests {
         assert_eq!(units.len(), 1 + 3 + 1);
         assert_eq!(units[4], GridUnit::Header("Folded".into(), 4));
         assert_eq!(first, [1, 1]);
+    }
+}
+
+#[cfg(test)]
+mod band_tests {
+    use super::band_cells;
+
+    #[test]
+    fn a_selection_box_takes_the_tiles_it_reaches_into_and_not_the_gap_beside_one() {
+        // tiles 100 wide in places 108 apart, from 6: the first is 6..106, the second 114..214
+        let cells = |lo, hi| band_cells(lo, hi, 6., 108., 100., 5., 9);
+        assert_eq!(cells(110., 150.), Some((1, 1)), "started in the gap right of the first tile: the second only");
+        assert_eq!(cells(104., 150.), Some((1, 1)), "the first tile's last 2 px are not enough");
+        assert_eq!(cells(90., 150.), Some((0, 1)), "well into the first");
+        assert_eq!(cells(0., 20.), Some((0, 0)));
+        assert_eq!(cells(0., 8.), None, "not yet 5 px into a tile");
+        assert_eq!(cells(300., 700.), Some((2, 6)), "the third tile is 222..322");
     }
 }

@@ -125,6 +125,17 @@ fn with_image_crate(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     Ok(Decoded { frames: vec![(to_bgra(shrink(img.into_rgba8(), max_side)), 0)], orientation, exif, width, height })
 }
 
+/// Stephen's patch: an SVG's own picture, on a transparent ground, for its thumbnail (the shell's provider hands the picture over
+/// with black where the SVG has nothing). `None` for a file that is not a readable SVG.
+pub(crate) fn svg_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
+    if std::fs::metadata(path).ok()?.len() > 32 << 20 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let mut frames = svg(&bytes, size).ok()?.frames;
+    (!frames.is_empty()).then(|| frames.swap_remove(0).0)
+}
+
 fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     use resvg::{tiny_skia, usvg};
     let mut opt = usvg::Options::default();

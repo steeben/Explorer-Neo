@@ -141,6 +141,13 @@ fn design_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
 }
 
 pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
+    // (Stephen's patch: an SVG is drawn here, on a transparent ground: the shell's picture of it had a black one)
+    if matches!(kind, Kind::Thumbnail | Kind::ThumbnailOnly)
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        && let Some(b) = crate::look::decode::svg_thumbnail(path, size)
+    {
+        return Ok(fit_to(b, size));
+    }
     if matches!(kind, Kind::Thumbnail) {
         if let Some(b) = design_thumbnail(path, size) {
             return Ok(b);
@@ -584,6 +591,19 @@ mod tests {
         assert_eq!((wide.width, wide.height), (100, 50));
         let small = fit_to(Bgra { width: 48, height: 48, data: vec![7; 48 * 48 * 4] }, 168);
         assert_eq!((small.width, small.height, small.data[0]), (48, 48, 7));
+    }
+
+    #[test]
+    fn an_svg_thumbnail_has_a_transparent_ground() {
+        let dir = std::env::temp_dir().join(format!("rf-svg-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dot.svg");
+        std::fs::write(&file, r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><circle cx="50" cy="50" r="20" fill="#ff0000"/></svg>"##).unwrap();
+        let b = crate::look::decode::svg_thumbnail(&file, 64).expect("a readable svg");
+        let at = |x: u32, y: u32| &b.data[((y * b.width + x) * 4) as usize..][..4];
+        assert_eq!(at(1, 1)[3], 0, "the corner is empty, not black");
+        assert_eq!(at(b.width / 2, b.height / 2), &[0, 0, 255, 255], "the circle, as BGRA");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

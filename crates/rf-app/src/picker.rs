@@ -272,8 +272,13 @@ fn picker_bounds(owner: isize, cx: &App) -> (WindowBounds, Option<DisplayId>) {
         let work = logical(place.work);
         let (w, h) = (f32::from(size_.width).min(work[2]), f32::from(size_.height).min(work[3]));
         let [x, y] = centred_within(place.window.map(logical).unwrap_or(work), work, [w, h]);
+        dialog_log(&format!(
+            "app picker: owner 0x{owner:x} on monitor {:#x} (scale {}), its window {:?}, work area {:?}; the dialog at {x},{y} {w}x{h} (logical)",
+            place.monitor, place.scale, place.window, place.work
+        ));
         return (WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h)))), Some(display.id()));
     }
+    dialog_log(&format!("app picker: no place or display found for owner 0x{owner:x}, the main display's middle"));
     let screen = cx.primary_display().map(|d| d.bounds().size).unwrap_or(size(px(1920.), px(1080.)));
     (WindowBounds::centered(picker_size_for(kept, screen), cx), None)
 }
@@ -360,16 +365,21 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
         window.set_window_title(&title);
         let hwnd = crate::look::window::hwnd_of(window);
         sh.set(hwnd);
-        if owner != 0 {
-            // stays above the app that asked, like its own dialog would
-            rf_win::window::set_owner(hwnd, owner);
-        }
-        rf_win::window::bring_to_front(hwnd);
-        if owner != 0 {
-            // setting the owner did not move us above it (see raise_above_owner)
-            dialog_log(&format!("app picker: shown, above its owner: {:?}", rf_win::window::is_above(hwnd, owner)));
-            raise_off_thread(hwnd);
-        }
+        // (Stephen's patch: from a thread of its own. Taking the front sends the window its activation at once, from inside this call,
+        // while the app is borrowed: the window's handler found it so and the process ended (0xc0000409), the dialog then fell back to
+        // Windows' own on the main display. On a thread, the messages wait until the loop is free.)
+        let _ = std::thread::Builder::new().name("picker-front".into()).spawn(move || {
+            if owner != 0 {
+                // stays above the app that asked, like its own dialog would
+                rf_win::window::set_owner(hwnd, owner);
+            }
+            rf_win::window::bring_to_front(hwnd);
+            if owner != 0 {
+                // setting the owner did not move us above it (see raise_above_owner)
+                rf_win::window::raise_above_owner(hwnd);
+                dialog_log(&format!("app picker: shown, above its owner: {:?}", rf_win::window::is_above(hwnd, owner)));
+            }
+        });
         let pipe = pipe.borrow_mut().take();
         cx.new(|cx| {
             let mut ws = Workspace::new(Some(start), None, window, cx);

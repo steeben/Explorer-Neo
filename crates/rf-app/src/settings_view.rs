@@ -3482,7 +3482,9 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let win_e_on = crate::DEFAULT_WIN_E.load(std::sync::atomic::Ordering::Relaxed);
     let dialogs_on = crate::FILE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed);
     // (only looks: the copy is made when the switch is turned on)
-    let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists());
+    // (Stephen's patch: a published copy has it as explorer_neo_dialog.dll: the switch could be turned off there but never on again)
+    let has_dll = std::env::current_exe()
+        .is_ok_and(|e| [rf_win::dialog_reg::PUBLISHED_DLL_NAME, rf_win::dialog_reg::DLL_NAME].iter().any(|n| e.with_file_name(n).exists()));
     // while rustyfiles is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page)
     // (Stephen's patch: archives on their own, whatever the default file manager; see `archive_default_card`)
