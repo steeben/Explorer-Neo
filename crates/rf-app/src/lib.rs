@@ -417,8 +417,16 @@ pub fn open_main_window_in_front(start: Option<Location>, cx: &mut App) -> Optio
 pub(crate) fn bring_forward(hwnd: isize, cx: &mut App) -> rf_win::switcher::activate::Outcome {
     // over Windows' Start menu no program may take the front by asking, which only flashed the button: the window is clicked, as
     // the user would
+    // (Stephen's patch: no more a click on its title bar, which moved the pointer and could press something else: the launch that
+    // asked for the window hands it the front, `rf_win::window::pass_front_to_running_window`; here any flash is taken back)
     if rf_win::window::start_menu_in_front() {
-        click_forward(hwnd, cx);
+        cx.spawn(async move |cx| {
+            for _ in 0..30 {
+                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                rf_win::window::stop_flash(hwnd);
+            }
+        })
+        .detach();
         return rf_win::switcher::activate::Outcome::Done;
     }
     let step = rf_win::window::front_attempt(hwnd);
@@ -437,34 +445,6 @@ pub(crate) fn bring_forward(hwnd: isize, cx: &mut App) -> rf_win::switcher::acti
     })
     .detach();
     rf_win::switcher::activate::Outcome::Flashed
-}
-
-/// Brings `hwnd` to the front over the Start menu with a click on its title bar ([`rf_win::window::click_title_bar`]); a few
-/// tries, then at least the menu is closed.
-fn click_forward(hwnd: isize, cx: &mut App) {
-    let wait = std::time::Duration::from_millis(60);
-    cx.spawn(async move |cx| {
-        for i in 0..6 {
-            // (the window has drawn)
-            cx.background_executor().timer(wait).await;
-            let Some(was_on_top) = rf_win::window::click_title_bar(hwnd, i) else {
-                rf_win::window::close_start_menu();
-                continue;
-            };
-            // (the click has been handled)
-            cx.background_executor().timer(wait).await;
-            rf_win::window::end_click(hwnd, was_on_top);
-            let front = rf_win::window::is_foreground(hwnd);
-            if rf_win::handover::tracing() {
-                rf_win::handover::trace(&format!("first: try {i} on window {hwnd:#x}: in front {front}"));
-            }
-            if front {
-                return;
-            }
-        }
-        rf_win::window::close_start_menu();
-    })
-    .detach();
 }
 
 fn open_main_window_handle(
@@ -943,6 +923,11 @@ pub fn main() {
                 }
                 for folder in &more_folders {
                     rf_win::handover::send_followup(folder);
+                }
+                // (Stephen's patch: the window the running program has shown for this launch gets the front from here: this
+                // launch is the one Windows lets have it. It was a click on the window's title bar, which moved the pointer.)
+                if pick.is_none() {
+                    rf_win::window::pass_front_to_running_window();
                 }
                 return;
             }

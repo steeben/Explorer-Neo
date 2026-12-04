@@ -200,7 +200,10 @@ impl FolderView {
                         m.set_pending("openwith", open_with, cx);
                         m.set_pending("new", new, cx);
                         if send_to {
-                            m.set_pending("sendto", send_to_items(targets, drives, send_items), cx);
+                            // (Stephen's patch: the paired Ferry devices first; less the entries switched off in Settings)
+                            let hidden = cx.global::<crate::settings::Settings>().menu.send_to_hidden.clone();
+                            let devices = crate::ferry::send_to_devices(&send_items, &hidden, cx);
+                            m.set_pending("sendto", send_to_items(devices, targets, drives, send_items, &hidden), cx);
                         }
                         // Settings: shell extensions listed in the menu itself, not in a submenu
                         if inline {
@@ -235,6 +238,14 @@ impl FolderView {
             Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(false, w, cx))),
             Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))),
         ]
+    }
+
+    /// Stephen's patch: "Open in Terminal"'s picture in the Windows look: the terminal's own, as Windows' menu has it.
+    fn terminal_picture(&self, cx: &mut Context<Self>) -> Option<MenuIcon> {
+        if !cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
+            return None;
+        }
+        self.images.update(cx, |images, cx| crate::app_icon::terminal_menu_icon(images, cx)).map(MenuIcon::Image)
     }
 
     fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], cx: &mut Context<Self>) -> Menu {
@@ -565,7 +576,8 @@ impl FolderView {
         if single_dir && mp.terminal && !in_archive {
             v.push(Item::Separator);
             let d = target_dir.clone();
-            v.push(Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())).hint("Ctrl+Shift+`"));
+            let picture = self.terminal_picture(cx).unwrap_or_else(|| icon(L::SquareTerminal));
+            v.push(Item::action(t!("Terminalde aç"), picture, move |_, _| open_terminal(d.clone())).hint("Ctrl+Shift+`"));
         }
         // (Stephen's patch, after Windows 11's menu: Share and Properties close the app's own part, the shell's extensions follow under
         // "More extensions", with the ones pinned from there standing right above it)
@@ -825,7 +837,8 @@ impl FolderView {
         v.push(Item::Separator);
         if !in_archive {
             let d = dir.to_path_buf();
-            v.push(Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())).hint("Ctrl+Shift+`"));
+            let picture = self.terminal_picture(cx).unwrap_or_else(|| icon(L::SquareTerminal));
+            v.push(Item::action(t!("Terminalde aç"), picture, move |_, _| open_terminal(d.clone())).hint("Ctrl+Shift+`"));
         }
         // the folder organizer: only where the folder has rules
         if !self.is_search() && crate::organizer::has_rules_for(dir, cx) {
@@ -1669,7 +1682,13 @@ fn send_to_fits(items: &[PathBuf], cx: &App) -> bool {
 
 /// The "Send to" submenu: the SendTo folder's entries, then the removable and network drives, as Explorer's menu has them. A click
 /// drops the items on the entry (a copy or a link, never a move), on the shell's worker thread.
-fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, items: Vec<PathBuf>) -> Pending {
+fn send_to_items(devices: Vec<Item>, targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, items: Vec<PathBuf>, hidden: &[String]) -> Pending {
+    let off = |path: &std::path::Path| {
+        let key = send_to_key(path);
+        hidden.iter().any(|h| h.eq_ignore_ascii_case(&key))
+    };
+    let targets: Vec<SendTarget> = targets.into_iter().filter(|(t, _)| !off(&t.path)).collect();
+    let drives: Vec<(PathBuf, String, L)> = drives.into_iter().filter(|(root, ..)| !off(root)).collect();
     let send = |target: PathBuf, items: Vec<PathBuf>| {
         move |_: &mut Window, _: &mut App| {
             let (target, items) = (target.clone(), items.clone());
@@ -1693,10 +1712,90 @@ fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, it
         }
         out.extend(drives.into_iter().map(|(root, name, l)| Item::action(name, icon(l), send(root, items.clone()))));
     }
+    // (Stephen's patch: the paired devices at the top, a line, then Windows' entries)
+    if !devices.is_empty() {
+        let mut all = devices;
+        if !out.is_empty() {
+            all.push(Item::Separator);
+        }
+        all.append(&mut out);
+        out = all;
+    }
     if out.is_empty() {
         out.push(Item::action(t!("Boş"), icon(L::Send), |_, _| {}).enabled(false));
     }
     Pending::Ready(Rc::new(out))
+}
+
+/// Stephen's patch: what tells an entry of "Send to" apart: a SendTo file's name, a drive's root.
+fn send_to_key(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Stephen's patch: an entry of "Send to" as Settings > Context menu lists it.
+#[derive(Clone)]
+pub(crate) struct SendEntry {
+    pub key: String,
+    pub name: String,
+    pub picture: Option<std::sync::Arc<RenderImage>>,
+    pub icon: L,
+}
+
+/// What Settings last read of "Send to", when, and whether it is being read.
+#[derive(Default)]
+struct SendList {
+    entries: Vec<SendEntry>,
+    read: Option<std::time::Instant>,
+    reading: bool,
+}
+impl Global for SendList {}
+
+/// The SendTo folder's entries and the drives "Send to" lists, whether switched off or not. Read off the UI thread (the names and
+/// pictures come from the shell): what was read last, and the windows are drawn again when new ones are in.
+pub(crate) fn send_to_listing(cx: &mut App) -> Vec<SendEntry> {
+    let list = cx.default_global::<SendList>();
+    let stale = list.read.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(15));
+    if stale && !list.reading {
+        list.reading = true;
+        let (tx, rx) = oneshot::channel();
+        rf_win::sta::run(move |_| {
+            let targets: Vec<SendTarget> = rf_win::sendto::targets()
+                .into_iter()
+                .map(|t| {
+                    let picture = rf_win::thumbs::get_image(&t.path, 32, rf_win::thumbs::Kind::Icon).ok();
+                    (t, picture)
+                })
+                .collect();
+            let drives: Vec<rf_win::drives::Drive> = rf_win::drives::visible_drives()
+                .into_iter()
+                .filter(|d| matches!(d.kind, rf_win::drives::DriveKind::Removable | rf_win::drives::DriveKind::Network))
+                .collect();
+            let _ = tx.send((targets, drives));
+        });
+        cx.spawn(async move |cx| {
+            let read = rx.await;
+            let _ = cx.update(|cx| {
+                let list = cx.default_global::<SendList>();
+                list.reading = false;
+                list.read = Some(std::time::Instant::now());
+                if let Ok((targets, drives)) = read {
+                    list.entries = targets
+                        .into_iter()
+                        .map(|(t, picture)| SendEntry {
+                            key: send_to_key(&t.path),
+                            picture: picture.as_ref().and_then(crate::image_cache::to_render_image),
+                            name: t.name,
+                            icon: L::Send,
+                        })
+                        .chain(drives.iter().map(|d| SendEntry { key: send_to_key(&d.root), name: crate::places::drive_name(d), picture: None, icon: crate::places::drive_icon(d) }))
+                        .collect();
+                }
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+    cx.default_global::<SendList>().entries.clone()
 }
 
 /// "Open with", with the user's own programs for the file's type first (in their order), then what Windows offers. Without a list

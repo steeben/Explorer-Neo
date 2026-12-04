@@ -357,6 +357,19 @@ impl Tab {
     }
 }
 
+/// Stephen's patch: what File Explorer is asked to show for a tab at `location`.
+fn explorer_target(location: &Location) -> PathBuf {
+    match location {
+        Location::Path(p) | Location::DiskUsage(p) => p.clone(),
+        Location::Search { root, .. } if !root.as_os_str().is_empty() => root.clone(),
+        Location::Library { file, .. } => file.clone(),
+        Location::Shell { parsing, .. } => PathBuf::from(parsing),
+        Location::RecycleBin => PathBuf::from("shell:RecycleBinFolder"),
+        Location::Home => PathBuf::from("shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"),
+        _ => PathBuf::from("shell:MyComputerFolder"),
+    }
+}
+
 /// How long the border of an Open / Save dialog pulses when its app is clicked.
 const DIALOG_PULSE: std::time::Duration = std::time::Duration::from_millis(700);
 
@@ -478,6 +491,8 @@ pub struct Workspace {
     tab_shift: Vec<crate::motion::Tween>,
     tab_drag_watch: Option<Task<()>>,
     tab_shift_ticker: Option<Task<()>>,
+    /// Draws the window while its tab strip fades.
+    strip_fade_ticker: Option<Task<()>>,
     /// Stephen's patch: an Open / Save dialog whose app was clicked while it is open: when, so that its border pulses; and the task
     /// that draws the pulse.
     dialog_pulse: Option<std::time::Instant>,
@@ -1389,6 +1404,7 @@ impl Workspace {
             tab_shift: Vec::new(),
             tab_drag_watch: None,
             tab_shift_ticker: None,
+            strip_fade_ticker: None,
             dialog_pulse: None,
             pulse_ticker: None,
             tab_merge: None,
@@ -2634,6 +2650,13 @@ impl Workspace {
                     .hint("Alt+P"),
             );
         }
+        // (Stephen's patch: a way into Windows' own File Explorer, at the current tab's place, even while rustyfiles is the default)
+        items.push(Item::Separator);
+        let explorer_icon = self
+            .images
+            .update(cx, |images, cx| crate::app_icon::explorer_menu_icon(images, cx))
+            .map_or(MenuIcon::Lucide(L::FolderOpen), MenuIcon::Image);
+        items.push(Item::action(crate::i18n::t("Open in File Explorer"), explorer_icon, with(|ws, _, cx| ws.open_in_file_explorer(cx))));
         // (Stephen's patch: Settings here, at the menu's end, instead of at the bottom of the sidebar)
         items.push(Item::Separator);
         // (in a tab of its own, the tab chosen: Stephen's patch)
@@ -2648,6 +2671,18 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    /// Stephen's patch: the current tab's place in Windows' File Explorer. A place Explorer has no name for here (Settings, a tag,
+    /// a search's results) opens This PC.
+    fn open_in_file_explorer(&mut self, cx: &mut Context<Self>) {
+        let target = explorer_target(self.active_tab().read(cx).location());
+        std::thread::spawn(move || {
+            if let Err(e) = rf_win::shell::open_in_file_explorer(&target) {
+                log::warn!("open in File Explorer {target:?}: {e:#}");
+                let _ = rf_win::shell::open_in_file_explorer(Path::new("shell:MyComputerFolder"));
+            }
+        });
     }
 
     fn split_pane(&mut self, side_by_side: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -3914,6 +3949,27 @@ impl Workspace {
         self.sidebar_menu_at(path, shift, window.mouse_position(), window, cx);
     }
 
+    /// Stephen's patch: the menu of a phone or camera's row in the sidebar.
+    fn device_menu(&mut self, key: String, name: String, place: Location, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let me = cx.entity().downgrade();
+        let (open, tab) = (place.clone(), place);
+        let (me_open, me_tab) = (me.clone(), me);
+        let items = vec![
+            Item::action(t!("Aç"), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |w, cx| {
+                let place = open.clone();
+                let _ = me_open.update(cx, |ws, cx| ws.navigate(place, w, cx));
+            }),
+            Item::action(t!("Yeni sekmede aç"), MenuIcon::Lucide(L::SquarePlus), move |w, cx| {
+                let place = tab.clone();
+                let _ = me_tab.update(cx, |ws, cx| ws.open_tab(place, w, cx));
+            }),
+            Item::Separator,
+            hide_device_item(key, name),
+        ];
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
     /// The sidebar's folder menu at `at`; `classic`: Windows' own menu (extended verbs) instead of ours.
     fn sidebar_menu_at(&mut self, path: PathBuf, classic: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon, Sub};
@@ -3941,6 +3997,13 @@ impl Workspace {
                 let _ = me.update(cx, |ws, cx| f(ws, p, w, cx));
             }
         };
+        // (Stephen's patch: in the Windows look "Open in Terminal" has the terminal's own icon, as Windows' menu does)
+        let terminal_icon = cx
+            .global::<crate::settings::Settings>()
+            .windows_file_explorer_theme
+            .then(|| self.images.update(cx, |images, cx| crate::app_icon::terminal_menu_icon(images, cx)))
+            .flatten()
+            .map_or(MenuIcon::Lucide(L::SquareTerminal), MenuIcon::Image);
         let mut items = vec![
             Item::action(t!("Aç"), MenuIcon::Lucide(L::SquareArrowOutUpRight), with(|ws, p, w, cx| ws.navigate(Location::Path(p), w, cx))),
             Item::action(t!("Yeni sekmede aç"), MenuIcon::Lucide(L::SquarePlus), with(|ws, p, w, cx| {
@@ -3976,7 +4039,7 @@ impl Workspace {
             Item::action(t!("Yolu kopyala"), MenuIcon::Lucide(L::ClipboardCopy), with(|_, p, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()))
             })),
-            Item::action(t!("Terminalde aç"), MenuIcon::Lucide(L::SquareTerminal), with(|_, p, _, _| {
+            Item::action(t!("Terminalde aç"), terminal_icon, with(|_, p, _, _| {
                 std::thread::spawn(move || {
                     let _ = rf_win::shell::open_terminal(&p);
                 });
@@ -3989,8 +4052,19 @@ impl Workspace {
             Item::Separator,
             Item::Sub { label: t!("Diğer seçenekleri göster").into(), icon: MenuIcon::Lucide(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None },
         ]);
-        // a cloud or WSL place can be taken off the sidebar on its own (it comes back from Settings > Files and folders)
-        if self.places.read(cx).cloud.iter().any(|c| c.path == path) {
+        // (Stephen's patch: a device of the Devices section goes by its own list: it comes back from Settings > Sidebar)
+        let device = self
+            .places
+            .read(cx)
+            .cloud
+            .iter()
+            .find(|c| c.path == path && (crate::places::is_cross_device(&c.path) || crate::places::is_wsl(&c.path)))
+            .map(|c| (c.path.to_string_lossy().into_owned(), c.title.clone()));
+        if let Some((key, name)) = device {
+            let at = items.len() - 2;
+            items.insert(at, hide_device_item(key, name));
+        } else if self.places.read(cx).cloud.iter().any(|c| c.path == path) {
+            // a cloud place can be taken off the sidebar on its own (it comes back from Settings > Files and folders)
             let at = items.len() - 2;
             let key = path.to_string_lossy().into_owned();
             items.insert(
@@ -5956,11 +6030,24 @@ impl Workspace {
         sections.push(("drives", sec_drives.into_any_element()));
         // phones and cameras under This PC (issue 49: "The phone also doesn't show up as a location in sidebar"); they are no roots of
         // the folder tree, so they are listed with the tree on too
-        let devices = if shown("drives") && devices_on { self.places.read(cx).devices.clone() } else { Vec::new() };
+        // (Stephen's patch: less the devices taken off one by one, right click > Hide from sidebar or Settings > Sidebar)
+        let off = cx.global::<crate::settings::Settings>().hidden_devices.clone();
+        let devices: Vec<_> = if shown("drives") && devices_on {
+            self.places.read(cx).devices.iter().filter(|d| !crate::places::device_hidden(&off, &d.parsing)).cloned().collect()
+        } else {
+            Vec::new()
+        };
         // (Stephen's patch: a phone or tablet linked through Windows' Phone Link has a Cross Device folder; it is a device, not a cloud)
         let linked: Vec<crate::places::Pinned> = if shown("drives") && devices_on {
             // (and the WSL distributions: Stephen's patch)
-            self.places.read(cx).cloud.iter().filter(|c| crate::places::is_cross_device(&c.path) || crate::places::is_wsl(&c.path)).cloned().collect()
+            self.places
+                .read(cx)
+                .cloud
+                .iter()
+                .filter(|c| crate::places::is_cross_device(&c.path) || crate::places::is_wsl(&c.path))
+                .filter(|c| !crate::places::device_hidden(&off, &c.path.to_string_lossy()))
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         };
@@ -5970,9 +6057,19 @@ impl Workspace {
             for (i, d) in devices.into_iter().enumerate().filter(|_| !hidden_rows("devices")) {
                 let loc = Location::Shell { parsing: d.parsing.clone(), name: d.name.clone() };
                 let active = cur == loc;
-                sec_devices = sec_devices.child(fold_row(fv("devices"), self.sidebar_item(("sb-dev", i).into(), L::Usb, p.text_secondary, d.name.clone(), loc, active, false, None, p, cx, &["drive-removable-media"])));
+                let (key, name, place) = (d.parsing.clone(), d.name.clone(), loc.clone());
+                let row = self.sidebar_item(("sb-dev", i).into(), L::Usb, p.text_secondary, d.name.clone(), loc, active, false, None, p, cx, &["drive-removable-media"]);
+                // (a phone has no path, so no folder menu: a short one of its own)
+                let row = div().w_full().flex_shrink_0().child(row).on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.device_menu(key.clone(), name.clone(), place.clone(), window, cx);
+                    }),
+                );
+                sec_devices = sec_devices.child(fold_row(fv("devices"), row));
             }
-            let device_tree = if hidden_rows("devices") { None } else { self.device_tree(&cur, false, rail, cx) };
+            let device_tree = if hidden_rows("devices") || linked.is_empty() { None } else { self.device_tree(&cur, false, rail, cx) };
             let linked = if device_tree.is_some() { Vec::new() } else { linked };
             if let Some(tree) = device_tree {
                 let el = match fv("devices") {
@@ -7018,6 +7115,17 @@ impl Render for Workspace {
         // would do nothing. The current folder takes focus back.
         if window.focused(cx).is_none() && !self.tabs.is_empty() {
             self.focus_active(window, cx);
+        }
+        // (Stephen's patch: the tab strip fades between its active and inactive colours)
+        if let Some(left) = theme::fade_strip(window) {
+            crate::motion::drive(&mut self.strip_fade_ticker, left, cx);
+        }
+        // (and the programs' icons some menu rows have are fetched before a menu asks for them)
+        if cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
+            self.images.update(cx, |images, cx| {
+                crate::app_icon::explorer_menu_icon(images, cx);
+                crate::app_icon::terminal_menu_icon(images, cx);
+            });
         }
         let mut p = Palette::for_window(window);
         // (Stephen's patch) the background colour reaches the bars too: the address row, the command bar and the selected tab (which
@@ -8122,6 +8230,14 @@ fn fold_row(vis: Option<f32>, row: impl IntoElement) -> AnyElement {
         Some(v) => div().w_full().flex_shrink_0().max_h(px(40. * v)).overflow_hidden().opacity(v).child(row).into_any_element(),
         None => row.into_any_element(),
     }
+}
+
+/// Stephen's patch: "Hide from sidebar" for a device of the Devices section.
+fn hide_device_item(key: String, name: String) -> crate::fluent_menu::Item {
+    crate::fluent_menu::Item::action(crate::i18n::t("Hide from sidebar"), crate::fluent_menu::MenuIcon::Lucide(L::EyeOff), move |_, cx| {
+        let (key, name) = (key.clone(), name.clone());
+        crate::settings::update(cx, move |s| crate::places::set_device_hidden(&mut s.hidden_devices, &key, &name, true))
+    })
 }
 
 /// The cloud and WSL places that are not hidden one by one (`Settings::hidden_places`, paths compared without regard to case).

@@ -145,6 +145,9 @@ const HOVER_DELAY: Duration = Duration::from_millis(220);
 
 pub struct MenuView {
     quick: Vec<Quick>,
+    /// Stephen's patch: the menu stands above the point it was opened at: its quick buttons are at its bottom, next to the
+    /// pointer, as in Windows 11 (set with each layout, `layout_ex`).
+    quick_low: std::cell::Cell<bool>,
     root: Rc<Vec<Item>>,
     /// Bumped by `set_root` (the root popup must be rebuilt).
     root_gen: u64,
@@ -363,6 +366,7 @@ fn show_ex(
     let main = window.window_handle();
     let view = cx.new(|cx| MenuView {
         quick: menu.quick,
+        quick_low: Default::default(),
         root: Rc::new(menu.items),
         root_gen: 0,
         pos,
@@ -735,7 +739,10 @@ impl Render for LevelView {
                         let top0 = base.get().unwrap_or(r[1]);
                         base.set(Some(top0));
                         let top = top0 + ((y - y0) * s).round() as i32;
-                        rf_win::window::place_quietly(hwnd, [r[0], top, r[2], top + ((h * s).round() as i32).max(1)]);
+                        // (Stephen's patch: the window is that much taller than the menu it shows: without it the menu's bottom
+                        // padding was cut when rows arrived)
+                        let tall = ((h * s).round() as i32).max(1) + rf_win::window::frame_height(hwnd);
+                        rf_win::window::place_quietly(hwnd, [r[0], top, r[2], top + tall]);
                     }
                 })
                 .detach();
@@ -757,7 +764,9 @@ impl Render for LevelView {
         if t < 1.0 {
             window.request_animation_frame();
         }
-        let off = px(-crate::motion::DROP * (1.0 - t));
+        // (up, for a menu that stands above the point it was opened at)
+        let way = if level == 0 && self.menu.read(cx).quick_low.get() { 1. } else { -1. };
+        let off = px(way * crate::motion::DROP * (1.0 - t));
         let panel = panel.map(|panel| {
             let d = div().size_full().relative().opacity(t).child(panel);
             if level == 0 { d.top(off) } else { d.left(off) }
@@ -836,6 +845,12 @@ fn capsule_target(hl: Option<(usize, usize)>, open: &[usize], lv: usize, items: 
         return Capsule::Row(ix);
     }
     if on_level.is_some() { Capsule::Hidden } else { Capsule::Gone }
+}
+
+/// Whether a menu of height `h` with its top at `y`, opened at `pointer`, has the pointer in its lower half: its quick buttons
+/// then stand at its bottom.
+fn quick_goes_low(pointer: f32, y: f32, h: f32) -> bool {
+    pointer - y > h / 2.
 }
 
 /// A list without separators at its ends or two in a row (what is left when a row between them goes).
@@ -1372,7 +1387,9 @@ impl MenuView {
 
     fn render_quick(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let explorer_toolbar = self.labeled_quick();
-        let mut row = h_flex().h(px(self.quick_h() - 1.)).px_1().items_center();
+        // (Stephen's patch: the row takes in the menu's padding at its end, so that the buttons stand in the middle between the
+        // menu's edge and the line, the same at the top and at the bottom; the menu's height is what it was)
+        let mut row = h_flex().h(px(self.quick_h() - 1. + liquid::metrics(self.liquid).pad_y)).px_1().items_center();
         if explorer_toolbar {
             row = row.w_full();
         } else {
@@ -1389,6 +1406,9 @@ impl MenuView {
                     .when(explorer_toolbar, |d| d.flex_1().flex_col().gap_1())
                     .when(!explorer_toolbar, |d| d.w(px(36.)))
                     .h(px(if explorer_toolbar { 52. } else { 32. }))
+                    // (the picture and the name a touch lower: the name's line has more room under its letters than the picture
+                    // has over its own, so centred by their boxes they looked high)
+                    .when(explorer_toolbar, |d| d.pt(px(3.)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1423,7 +1443,13 @@ impl MenuView {
                 row = row.child(div().w(px(1.)).h(px(30.)).bg(p.divider));
             }
         }
-        v_flex().child(row).child(div().h(px(1.)).mx(px(-liquid::metrics(self.liquid).pad_x)).bg(p.divider)).into_any_element()
+        // (the line is between the buttons and the rows, whichever end they are at)
+        let line = div().h(px(1.)).mx(px(-liquid::metrics(self.liquid).pad_x)).bg(p.divider);
+        if self.quick_low.get() {
+            v_flex().child(line).child(row).into_any_element()
+        } else {
+            v_flex().child(row).child(line).into_any_element()
+        }
     }
 
     fn capsule_row(&self, lv: usize, items: &[Item]) -> Capsule {
@@ -1818,13 +1844,16 @@ impl MenuView {
                     if (if above { py_ - h_full } else { py_ }) < ay + EDGE {
                         y = (bottom - EDGE - h_full).max(ay + EDGE);
                     }
+                    // (the buttons go to the end that is nearer the pointer: the bottom when the menu is mostly above it)
+                    self.quick_low.set(quick && quick_goes_low(py_, y, h));
                     (x, y)
                 }
                 Some((prev, _)) => {
                     let (px0, py0) = (f32::from(prev.origin.x), f32::from(prev.origin.y));
                     let parent = &levels[lv - 1];
                     let ix = self.open[lv - 1];
-                    let parent_quick = lv == 1 && !self.quick.is_empty();
+                    // (buttons at the bottom do not push the rows down)
+                    let parent_quick = lv == 1 && !self.quick.is_empty() && !self.quick_low.get();
                     // (a parent that scrolls: where the row is now; the offset is 0 or below)
                     let scrolled = f32::from(self.scroll_of(lv - 1).offset().y);
                     let row_y = py0 + m.pad_y + if parent_quick { self.quick_h() } else { 0. } + parent[..ix].iter().map(|i| i.height(&m)).sum::<f32>() + scrolled;
@@ -1908,9 +1937,12 @@ impl MenuView {
         v_flex()
             .w_full()
             .px(px(m.pad_x))
-            .py(px(m.pad_y))
-            .when(quick, |d| d.child(self.render_quick(p, cx)))
+            // (the quick row has the padding of its own end)
+            .pt(px(if quick && !self.quick_low.get() { 0. } else { m.pad_y }))
+            .pb(px(if quick && self.quick_low.get() { 0. } else { m.pad_y }))
+            .when(quick && !self.quick_low.get(), |d| d.child(self.render_quick(p, cx)))
             .child(body)
+            .when(quick && self.quick_low.get(), |d| d.child(self.render_quick(p, cx)))
             .into_any_element()
     }
 }
@@ -1945,8 +1977,9 @@ impl Render for MenuView {
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(content)
                     // Fluent flyout entrance: a short fade with a few pixels of drop
-                    .with_animation(("menu-in", lv), crate::motion::enter(crate::motion::FAST), move |el, t| {
-                        el.opacity(t).top(px(y - crate::motion::DROP * (1. - t)))
+                    .with_animation(("menu-in", lv), crate::motion::enter(crate::motion::FAST), {
+                        let way = if self.quick_low.get() { 1. } else { -1. };
+                        move |el, t| el.opacity(t).top(px(y + way * crate::motion::DROP * (1. - t)))
                     })
                     .into_any_element(),
             );
@@ -2074,5 +2107,19 @@ mod tests {
         assert_eq!(level_height(&rows(5, 2), false, &m), 12.0 + 5.0 * 34.0 + 2.0 * 9.0);
         assert_eq!(Item::Separator.height(&m), 9.0);
         assert_eq!(rows(1, 0)[0].height(&m), 34.0);
+    }
+}
+
+#[cfg(test)]
+mod quick_low_tests {
+    use super::quick_goes_low;
+
+    #[test]
+    fn the_quick_buttons_stand_at_the_end_nearer_the_pointer() {
+        assert!(!quick_goes_low(100., 100., 600.), "opened downwards: at the top");
+        assert!(quick_goes_low(900., 300., 600.), "opened upwards: at the bottom");
+        // too tall for either side, moved up to fit: the half the pointer is in
+        assert!(quick_goes_low(700., 200., 600.));
+        assert!(!quick_goes_low(300., 200., 600.));
     }
 }

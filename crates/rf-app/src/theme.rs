@@ -185,7 +185,7 @@ impl Palette {
         // could hardly be told from the others), the selected tab the bars' white, open into them.
         if explorer_look && !p.dark {
             // (and paler in a window that is not the active one, so it is plain which window is)
-            p.titlebar_bg = if looks_active(window) { hex(0xE0E0E0) } else { hex(0xF0F0F0) };
+            p.titlebar_bg = strip_base(false, strip_amount(window));
             p.sidebar_bg = hex(0xFFFFFF);
             p.content_bg = hex(0xFFFFFF);
             p.address_bg = hex(0xFAFAFA);
@@ -197,7 +197,7 @@ impl Palette {
         // selected tab that grey too, so that it runs on into the row under it
         if explorer_look && p.dark && crate::settings::theme_override() != crate::settings::ThemePref::Black {
             // (not pure black: a colour theme shows on it; lighter in a window that is not the active one)
-            p.titlebar_bg = strip_base(true, looks_active(window));
+            p.titlebar_bg = strip_base(true, strip_amount(window));
             p.address_bg = hex(0x202020);
             p.toolbar_bg = hex(0x202020);
             p.tab_active = hex(0x202020);
@@ -217,7 +217,7 @@ impl Palette {
                 p.sidebar_bg = Hsla { a: a(v), ..base };
             }
             if let Some(v) = crate::settings::acrylic_area("tabs") {
-                p.titlebar_bg = Hsla { a: a(v), ..strip_base(p.dark, looks_active(window)) };
+                p.titlebar_bg = Hsla { a: a(v), ..strip_base(p.dark, strip_amount(window)) };
             }
             if let Some(v) = crate::settings::acrylic_area("address") {
                 p.address_bg = Hsla { a: a(v), ..base };
@@ -334,14 +334,57 @@ pub fn popup_material(liquid: bool) -> WindowBackgroundAppearance {
 /// Stephen's patch: with the main windows on Acrylic, the two washes the file list has over it (the window's darkness, the list's own
 /// colour), for a popup that should look as the file list does. `None` for each one that is not set, or when the backdrop is another.
 /// Stephen's patch: the tab strip's colour in the Windows look: near black (near white in the light theme) in the active window, a
-/// step toward grey in one that is not.
-fn strip_base(dark: bool, active: bool) -> Hsla {
-    match (dark, active) {
-        (true, true) => hex(0x080808),
-        (true, false) => hex(0x191919),
-        (false, true) => hex(0xE0E0E0),
-        (false, false) => hex(0xF0F0F0),
-    }
+/// step toward grey in one that is not. `active` is 1 for the one, 0 for the other, in between while it fades.
+fn strip_base(dark: bool, active: f32) -> Hsla {
+    let (off, on) = if dark { (0x191919, 0x080808) } else { (0xF0F0F0, 0xE0E0E0) };
+    let (a, b): (Rgba, Rgba) = (rgb(off), rgb(on));
+    let mix = |x: f32, y: f32| x + (y - x) * active.clamp(0., 1.);
+    Rgba { r: mix(a.r, b.r), g: mix(a.g, b.g), b: mix(a.b, b.b), a: 1. }.into()
+}
+
+/// Stephen's patch: how long a tab strip takes between its inactive and active colours.
+const STRIP_FADE: std::time::Duration = std::time::Duration::from_millis(250);
+
+thread_local! {
+    /// The windows whose strip fades: whether each is to look active, how far toward the active colour it was when that last
+    /// changed, and when that was.
+    static STRIPS: std::cell::RefCell<std::collections::HashMap<u64, (bool, f32, std::time::Instant)>> = Default::default();
+}
+
+/// How far toward the active colour a strip is, `since` after it set out from `from`.
+fn faded(active: bool, from: f32, since: std::time::Duration) -> f32 {
+    let goal = if active { 1. } else { 0. };
+    let t = (since.as_secs_f32() / STRIP_FADE.as_secs_f32()).min(1.);
+    from + (goal - from) * crate::motion::ease_point(t)
+}
+
+/// Has `window`'s strip fade, noting at each drawing whether it looks active now. The time the fade still has to run, for which
+/// the caller keeps drawing; `None` when it stands. (Only for a window that does keep drawing: one that is not asked for here
+/// changes its colour at once, as before.)
+pub fn fade_strip(window: &Window) -> Option<std::time::Duration> {
+    let active = looks_active(window);
+    let id = window.window_handle().window_id().as_u64();
+    let now = std::time::Instant::now();
+    STRIPS.with_borrow_mut(|strips| {
+        let goal = if active { 1. } else { 0. };
+        let Some(s) = strips.get_mut(&id).filter(|_| crate::motion::enabled()) else {
+            strips.insert(id, (active, goal, now.checked_sub(STRIP_FADE).unwrap_or(now)));
+            return None;
+        };
+        if s.0 != active {
+            *s = (active, faded(s.0, s.1, now.duration_since(s.2)), now);
+        }
+        STRIP_FADE.checked_sub(now.duration_since(s.2)).filter(|left| !left.is_zero())
+    })
+}
+
+/// How far toward the active colour `window`'s strip is drawn now.
+fn strip_amount(window: &Window) -> f32 {
+    let active = looks_active(window);
+    let id = window.window_handle().window_id().as_u64();
+    STRIPS
+        .with_borrow(|strips| strips.get(&id).filter(|s| s.0 == active && crate::motion::enabled()).map(|s| faded(s.0, s.1, s.2.elapsed())))
+        .unwrap_or(if active { 1. } else { 0. })
 }
 
 /// Stephen's patch: whether a window looks active: it is the active one, or it was the last that was and a menu, flyout or list of
@@ -586,4 +629,20 @@ mod tests {
 /// coordinates are its display's, so that display is the one that reads them right.
 pub fn popup_display(owner: &Window, cx: &App) -> Option<DisplayId> {
     owner.display(cx).map(|d| d.id())
+}
+
+#[cfg(test)]
+mod strip_fade_tests {
+    use super::{STRIP_FADE, faded};
+
+    #[test]
+    fn the_strip_goes_from_one_colour_to_the_other_and_turns_back_from_where_it_is() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(faded(true, 0., ms(0)), 0.);
+        assert!((faded(true, 0., STRIP_FADE) - 1.).abs() < 1e-3);
+        let half = faded(false, 1., STRIP_FADE / 2);
+        assert!(half > 0. && half < 1., "{half}");
+        assert!((faded(true, half, ms(0)) - half).abs() < 1e-6, "no jump when it turns back");
+        assert!((faded(false, half, STRIP_FADE * 2)).abs() < 1e-3);
+    }
 }

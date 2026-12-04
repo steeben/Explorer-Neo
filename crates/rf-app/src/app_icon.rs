@@ -41,6 +41,19 @@ pub fn explorer_exe() -> Option<String> {
     p.exists().then(|| p.to_string_lossy().into_owned())
 }
 
+/// Stephen's patch: File Explorer's icon at a menu row's size; `None` until it is read (the caller has its own picture then).
+pub fn explorer_menu_icon(images: &mut crate::image_cache::ImageCache, cx: &mut gpui_kit::Context<crate::image_cache::ImageCache>) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+    static EXE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let exe = EXE.get_or_init(explorer_exe).as_deref()?;
+    images.shell_icon_ui(exe, 16, cx)
+}
+
+/// Stephen's patch: the picture of the terminal "Open in Terminal" starts, at a menu row's size (Windows Terminal's, as in
+/// Windows' menu); `None` until it is read.
+pub fn terminal_menu_icon(images: &mut crate::image_cache::ImageCache, cx: &mut gpui_kit::Context<crate::image_cache::ImageCache>) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+    images.shell_icon_ui(&rf_win::shell::terminal_icon_source(), 16, cx)
+}
+
 /// The icon rustyfiles shows (its windows and its shortcuts): the one chosen in Settings, else File Explorer's in the Windows look,
 /// else the program's own (`None`).
 pub fn effective(chosen: Option<&str>) -> Option<String> {

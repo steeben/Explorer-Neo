@@ -580,6 +580,29 @@ fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> Any
     found_mark(title, p, row).into_any_element()
 }
 
+/// Stephen's patch: a sub-row with a small picture or icon before its title.
+fn sub_iconed(p: &Palette, picture: AnyElement, title: &str, control: AnyElement) -> AnyElement {
+    note_setting(title, None);
+    let row = h_flex()
+        .min_h(px(48.))
+        .pl(px(56.))
+        .pr_4()
+        .py_2()
+        .gap_x_4()
+        .items_center()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w(px(WORDS_MIN))
+                .gap_3()
+                .items_center()
+                .child(div().size(px(20.)).flex_shrink_0().flex().items_center().justify_center().child(picture))
+                .child(div().text_sm().child(title.to_string())),
+        )
+        .child(beside(control));
+    found_mark(title, p, row).into_any_element()
+}
+
 /// A sub-row with a picture before its title (Stephen's patch: the app extensions' list, with each extension's own icon).
 fn sub_pictured(p: &Palette, picture: Option<std::path::PathBuf>, title: &str, control: AnyElement) -> AnyElement {
     note_setting(title, None);
@@ -1127,7 +1150,48 @@ fn context_menu_page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement>
     let mut v: Vec<AnyElement> = Vec::new();
     v.push(section(p, t("File actions")));
     v.push(div().pb_2().text_sm().text_color(p.text_secondary).child(t("Available context menu options depend on the selected file type. Only relevant items will be displayed.")).into_any_element());
-    v.push(card(p, L::Send, t("Send to"), None, sw("w11-sendto", p, s.menu.send_to, |s, v| s.menu.send_to = v)));
+    // (Stephen's patch: "Send to" opens to its entries, each with a switch: the paired Ferry devices, the SendTo folder's, the drives)
+    {
+        let mut entries: Vec<crate::ctx_menu::SendEntry> = crate::ferry::paired_devices(cx)
+            .into_iter()
+            .map(|(peer, _)| crate::ctx_menu::SendEntry { key: crate::ferry::send_to_key(&peer), name: peer.name, picture: None, icon: L::Monitor })
+            .collect();
+        entries.extend(crate::ctx_menu::send_to_listing(cx));
+        let (pp, hidden) = (*p, s.menu.send_to_hidden.clone());
+        v.push(expander(
+            "w11-sendto-list",
+            p,
+            L::Send,
+            t("Send to"),
+            Some(t("Choose what the Send to menu lists")),
+            Some(sw("w11-sendto", p, s.menu.send_to, |s, v| s.menu.send_to = v)),
+            move || {
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let on = !hidden.iter().any(|h| h.eq_ignore_ascii_case(&e.key));
+                        let key = e.key.clone();
+                        let toggle = switch(("w11-sendto-item", i), &pp, on, move |_, cx| {
+                            let key = key.clone();
+                            settings::update(cx, move |s| {
+                                s.menu.send_to_hidden.retain(|h| !h.eq_ignore_ascii_case(&key));
+                                if on {
+                                    s.menu.send_to_hidden.push(key);
+                                }
+                            })
+                        });
+                        let picture = match e.picture {
+                            Some(im) => gpui_kit::img(im).size(px(20.)).into_any_element(),
+                            None => Icon::new(e.icon).size(px(18.)).into_any_element(),
+                        };
+                        sub_iconed(&pp, picture, &e.name, toggle)
+                    })
+                    .collect()
+            },
+            cx,
+        ));
+    }
     v.push(card(p, L::Printer, t("Print"), None, sw("w11-print", p, s.menu.print, |s, v| s.menu.print = v)));
     v.push(card(p, L::SquareArrowOutUpRight, t("Create shortcut"), None, sw("w11-shortcut", p, s.menu.create_shortcut, |s, v| s.menu.create_shortcut = v)));
     v.push(card(p, L::ClipboardCopy, t("Copy as path"), None, sw("w11-path", p, s.menu.copy_path, |s, v| s.menu.copy_path = v)));
@@ -3999,6 +4063,35 @@ fn sidebar_page(p: &Palette, s: &Settings, _cx: &mut App) -> Vec<AnyElement> {
                 })
             });
             v.push(card(p, L::Cloud, &crate::i18n::td(&c.title), Some(&desc), toggle));
+        }
+    }
+    // (Stephen's patch) the devices under Devices, each shown or not; one hidden and not connected now stays listed, to be shown again
+    let mut devices = crate::places::known_devices();
+    let connected = devices.len();
+    for (key, name) in &s.hidden_devices {
+        if !devices.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            devices.push((key.clone(), name.clone()));
+        }
+    }
+    if !devices.is_empty() {
+        v.push(section(p, crate::i18n::t("Devices in the sidebar")));
+        for (i, (key, name)) in devices.into_iter().enumerate() {
+            let on = !crate::places::device_hidden(&s.hidden_devices, &key);
+            let path = std::path::Path::new(&key);
+            let wsl = crate::places::is_wsl(path);
+            let desc = if i >= connected {
+                crate::i18n::t("Not connected").to_string()
+            } else if wsl || crate::places::is_cross_device(path) {
+                key.clone()
+            } else {
+                crate::i18n::t("Phone or camera").to_string()
+            };
+            let (k, n) = (key.clone(), name.clone());
+            let toggle = switch(("sbp-device", i), p, on, move |_, cx| {
+                let (k, n) = (k.clone(), n.clone());
+                settings::update(cx, move |s| crate::places::set_device_hidden(&mut s.hidden_devices, &k, &n, on))
+            });
+            v.push(card(p, if wsl { L::SquareTerminal } else { L::Smartphone }, &name, Some(&desc), toggle));
         }
     }
     // (Stephen's patch) Libraries: its six folders, then the Windows libraries and folders the user adds

@@ -137,7 +137,25 @@ fn wanted(hwnd: HWND, id_object: i32, id_child: i32) -> bool {
         && now_ms() >= QUIET_UNTIL.load(Ordering::Relaxed)
 }
 
+/// Stephen's patch: an Explorer window that appears while one is asked for on purpose (`quiet_for`) is left alone for good, not only
+/// while the quiet lasts: shown again later, it was taken over after all.
+fn spared(hwnd: HWND, id_object: i32, id_child: i32) -> bool {
+    let spare = id_object == OBJID_WINDOW.0
+        && id_child == 0
+        && !hwnd.is_invalid()
+        && now_ms() < QUIET_UNTIL.load(Ordering::Relaxed)
+        && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
+        && crate::look::target::class_of(hwnd) == "CabinetWClass";
+    if spare {
+        SEEN.with(|s| s.borrow_mut().insert(hwnd.0 as isize));
+    }
+    spare
+}
+
 unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+    if spared(hwnd, id_object, id_child) {
+        return;
+    }
     // (made: see-through before its first frame; looked at when it is shown)
     if wanted(hwnd, id_object, id_child) && !SEEN.with(|s| s.borrow().contains(&(hwnd.0 as isize))) {
         veil(hwnd);
@@ -146,7 +164,7 @@ unsafe extern "system" fn on_create(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_obj
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
     // top-level Explorer frames only
-    if !wanted(hwnd, id_object, id_child) {
+    if spared(hwnd, id_object, id_child) || !wanted(hwnd, id_object, id_child) {
         unveil(hwnd);
         return;
     }

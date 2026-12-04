@@ -274,6 +274,31 @@ pub fn is_wsl(path: &std::path::Path) -> bool {
 static KNOWN_CLOUDS: std::sync::Mutex<Vec<Pinned>> = std::sync::Mutex::new(Vec::new());
 static KNOWN_LIBRARIES: std::sync::Mutex<Vec<rf_win::libraries::Library>> = std::sync::Mutex::new(Vec::new());
 
+/// Stephen's patch: the devices the last load found, for Settings > Sidebar: phones and cameras (the shell's), and the linked ones
+/// and WSL distributions (folders). Each as (what tells it apart, its name).
+static KNOWN_PORTABLE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+static KNOWN_LINKED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The devices the sidebar's Devices section can show (whether hidden or not).
+pub fn known_devices() -> Vec<(String, String)> {
+    let mut v = KNOWN_PORTABLE.lock().map(|v| v.clone()).unwrap_or_default();
+    v.extend(KNOWN_LINKED.lock().map(|v| v.clone()).unwrap_or_default());
+    v
+}
+
+/// Whether the device `key` is taken off the sidebar (`Settings::hidden_devices`, compared without regard to case).
+pub fn device_hidden(hidden: &[(String, String)], key: &str) -> bool {
+    hidden.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
+}
+
+/// Takes the device off the sidebar, or puts it back.
+pub fn set_device_hidden(hidden: &mut Vec<(String, String)>, key: &str, name: &str, off: bool) {
+    hidden.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+    if off {
+        hidden.push((key.to_string(), name.to_string()));
+    }
+}
+
 /// The cloud drives Home can show (whether hidden or not), as the last load found them.
 pub fn known_clouds() -> Vec<Pinned> {
     KNOWN_CLOUDS.lock().map(|v| v.clone()).unwrap_or_default()
@@ -517,6 +542,9 @@ impl Places {
             let alive = this
                 .update(cx, |p, cx| {
                     let found = steady_devices(&p.devices, found, &mut misses, DEVICE_MISSES);
+                    if let Ok(mut k) = KNOWN_PORTABLE.lock() {
+                        *k = found.iter().map(|d| (d.parsing.clone(), d.name.clone())).collect();
+                    }
                     if p.devices != found {
                         p.devices = found;
                         cx.notify();
@@ -694,6 +722,9 @@ impl Places {
                 if let Ok(mut k) = KNOWN_CLOUDS.lock() {
                     *k = p.top_cloud.clone();
                 }
+                if let Ok(mut k) = KNOWN_LINKED.lock() {
+                    *k = cloud.iter().filter(|c| is_cross_device(&c.path) || is_wsl(&c.path)).map(|c| (c.path.to_string_lossy().into_owned(), c.title.clone())).collect();
+                }
                 p.cloud = cloud;
                 p.extras_loaded = true;
                 cx.notify();
@@ -855,5 +886,23 @@ mod steady_device_tests {
         // the third look in a row without it: gone
         shown = steady_devices(&shown, vec![dev("phone")], &mut misses, 3);
         assert_eq!(shown.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["phone"]);
+    }
+}
+
+#[cfg(test)]
+mod hidden_device_tests {
+    use super::{device_hidden, set_device_hidden};
+
+    #[test]
+    fn a_device_is_hidden_and_shown_again_on_its_own() {
+        let mut hidden = Vec::new();
+        set_device_hidden(&mut hidden, r"\\wsl.localhost\Ubuntu", "Ubuntu", true);
+        set_device_hidden(&mut hidden, "::{phone}", "Phone", true);
+        set_device_hidden(&mut hidden, "::{PHONE}", "Phone", true);
+        assert_eq!(hidden.len(), 2, "hidden twice is there once");
+        assert!(device_hidden(&hidden, r"\\WSL.LOCALHOST\ubuntu"));
+        set_device_hidden(&mut hidden, r"\\wsl.localhost\ubuntu", "Ubuntu", false);
+        assert!(!device_hidden(&hidden, r"\\wsl.localhost\Ubuntu"));
+        assert!(device_hidden(&hidden, "::{phone}"));
     }
 }

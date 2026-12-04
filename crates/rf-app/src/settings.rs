@@ -363,6 +363,9 @@ pub struct MenuPrefs {
     pub terminal: bool,
     /// Explorer's "Send to" (the SendTo folder's entries and the drives) in the first menu. Issue 117.
     pub send_to: bool,
+    /// Stephen's patch: the entries taken out of "Send to" (Settings > Context menu): a SendTo file's name, a drive's root, or
+    /// "ferry:" and a paired device's id.
+    pub send_to_hidden: Vec<String>,
     /// Shell extensions under "Show more options" (off = listed at the bottom of the menu).
     pub shell_submenu: bool,
     /// A program that puts the same command into Windows 11's new menu and into the classic one (NanaZip does) is listed once: with
@@ -407,6 +410,7 @@ impl Default for MenuPrefs {
             shelf: true,
             terminal: true,
             send_to: true,
+            send_to_hidden: Vec::new(),
             shell_submenu: true,
             prefer_classic_commands: false,
             pinned_ext: Vec::new(),
@@ -642,6 +646,10 @@ pub struct Settings {
     /// (right click > Hide), like "Hidden drives"".
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_places: Vec<String>,
+    /// Stephen's patch: devices taken off the sidebar's Devices section one by one: (what tells the device apart: its path or the
+    /// shell's name for it; what it was called, for Settings while it is not connected).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_devices: Vec<(String, String)>,
     /// The accent colour of rustyfiles as "#RRGGBB"; empty: Windows' own accent (Settings > Appearance).
     pub accent_color: String,
     /// The user's own programs for kinds of files (Settings > File types; `rf_core::openrules`): the first program of a list opens
@@ -1149,6 +1157,7 @@ impl Default for Settings {
             folder_aliases: Default::default(),
             hidden_drives: Vec::new(),
             hidden_places: Vec::new(),
+            hidden_devices: Vec::new(),
             accent_color: String::new(),
             open_rules: Vec::new(),
             run_in_background: true,
@@ -2386,5 +2395,17 @@ dock_own_notifications = 3
         assert!(!s.dock_enabled);
         assert!(!s.dock_reserve);
         assert!(s.show_hidden);
+    }
+}
+
+#[cfg(test)]
+mod hidden_devices_tests {
+    #[test]
+    fn hidden_devices_are_written_and_read_back() {
+        let mut s = super::Settings::default();
+        s.hidden_devices = vec![(r"\wsl.localhost\Ubuntu".into(), "Ubuntu".into())];
+        let text = toml::to_string_pretty(&s).expect("settings are written");
+        let back: super::Settings = toml::from_str(&text).expect("and read again");
+        assert_eq!(back.hidden_devices, s.hidden_devices);
     }
 }

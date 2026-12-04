@@ -767,7 +767,8 @@ impl Render for QuestionView {
                             if (f32::from(h) - f32::from(vh)).abs() > 1. {
                                 window.on_next_frame(move |w, _| {
                                     let hwnd = crate::look::window::hwnd_of(w);
-                                    let new_h = (f32::from(h) * w.scale_factor()).round() as i32;
+                                    // (the window's frame below its content counts too: Stephen's patch)
+                                    let new_h = (f32::from(h) * w.scale_factor()).round() as i32 + rf_win::window::frame_height(hwnd);
                                     if let Some((r, _)) = rf_win::window::rect(hwnd) {
                                         rf_win::window::place_quietly(hwnd, [r[0], r[3] - new_h, r[2], r[3]]);
                                     }
@@ -823,6 +824,38 @@ pub(crate) fn menu_items(paths: &[PathBuf], cx: &App) -> Vec<Item> {
     v.push(Item::Separator);
     v.push(Item::action(t!("Ferry ayarları…"), MenuIcon::Lucide(L::Settings), |_, cx| open_settings(cx)));
     v
+}
+
+/// Stephen's patch: the paired devices, each with whether it is seen on the network now (then as it is seen). Empty with Ferry off.
+pub(crate) fn paired_devices(cx: &App) -> Vec<(Peer, bool)> {
+    let Some(f) = cx.try_global::<Ferry>() else { return Vec::new() };
+    let Some(nearby) = f.nearby.as_ref() else { return Vec::new() };
+    nearby
+        .trusted()
+        .into_iter()
+        .map(|d| match f.peers.iter().find(|p| p.id == d.id) {
+            Some(seen) => (seen.clone(), true),
+            None => (d, false),
+        })
+        .collect()
+}
+
+/// What tells a paired device apart among the entries of "Send to".
+pub(crate) fn send_to_key(peer: &Peer) -> String {
+    format!("ferry:{}", peer.id)
+}
+
+/// Stephen's patch: the paired devices at the top of "Send to": one that is not on the network now is there, greyed.
+pub(crate) fn send_to_devices(paths: &[PathBuf], hidden: &[String], cx: &App) -> Vec<Item> {
+    paired_devices(cx)
+        .into_iter()
+        .filter(|(peer, _)| !hidden.contains(&send_to_key(peer)))
+        .map(|(peer, seen)| {
+            let (paths, name) = (paths.to_vec(), peer.name.clone());
+            let item = Item::action(name, MenuIcon::Lucide(L::Monitor), move |_, cx| send(&peer, paths.clone(), cx));
+            if seen { item } else { item.hint(crate::i18n::t("Offline")).enabled(false) }
+        })
+        .collect()
 }
 
 pub(crate) fn open_settings(cx: &mut App) {

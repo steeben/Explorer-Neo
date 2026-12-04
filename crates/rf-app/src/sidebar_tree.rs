@@ -418,8 +418,9 @@ impl SidebarTree {
                 specs.push(RootSpec { path: c.path.clone(), label: c.title.clone(), kind: RootKind::Cloud });
             }
         } else if self.part == Part::Devices {
-            // (a linked phone and the WSL distributions)
-            for c in places.cloud.iter().filter(|c| crate::places::is_cross_device(&c.path) || crate::places::is_wsl(&c.path)) {
+            // (a linked phone and the WSL distributions, less those taken off one by one)
+            let off = &cx.global::<crate::settings::Settings>().hidden_devices;
+            for c in places.cloud.iter().filter(|c| crate::places::is_cross_device(&c.path) || crate::places::is_wsl(&c.path)).filter(|c| !crate::places::device_hidden(off, &c.path.to_string_lossy())) {
                 specs.push(RootSpec { path: c.path.clone(), label: c.title.clone(), kind: RootKind::Device });
             }
         } else {

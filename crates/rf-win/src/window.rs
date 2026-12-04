@@ -52,6 +52,19 @@ pub fn place(hwnd: isize, r: [i32; 4]) {
     }
 }
 
+/// Stephen's patch: how much taller the window is than what it draws in (physical pixels). A popup made without a title bar
+/// still has Windows' frame below it; a window resized to its content's height alone lost that much of the content's bottom.
+pub fn frame_height(hwnd: isize) -> i32 {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+    let h = HWND(hwnd as *mut _);
+    let (mut outer, mut inner) = (RECT::default(), RECT::default());
+    if unsafe { GetWindowRect(h, &mut outer) }.is_err() || unsafe { GetClientRect(h, &mut inner) }.is_err() {
+        return 0;
+    }
+    ((outer.bottom - outer.top) - (inner.bottom - inner.top)).max(0)
+}
+
 /// Moves/resizes the window (physical pixels) without restoring, activating or reordering it: a popup that grows to its content
 /// while another program keeps the keyboard.
 pub fn place_quietly(hwnd: isize, r: [i32; 4]) {
@@ -359,6 +372,93 @@ pub fn start_menu_in_front() -> bool {
             .is_some_and(|n| matches!(n.as_str(), "startmenuexperiencehost.exe" | "searchhost.exe" | "searchapp.exe"))
 }
 
+/// Stephen's patch: called by a second launch once the running program has shown the window it asked for. Windows gives the front
+/// to the first window of a program the user has just started, and to nobody else while the Start menu is open: so this launch
+/// shows a window of its own (one see-through pixel, no taskbar button), which gets the front, and from there hands the front to
+/// the running program's new window, which the one in front may do. No click, no key. True when that window is in front after.
+pub fn pass_front_to_running_window() -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, CreateWindowExW, DestroyWindow, DispatchMessageW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+        GetWindowThreadProcessId, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetLayeredWindowAttributes, ShowWindow, WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::{BOOL, w};
+    // the running program's window highest in the pile: the one it has just shown
+    struct Search {
+        me: u32,
+        found: Option<(HWND, u32)>,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(l.0 as *mut Search) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        let mut r = RECT::default();
+        let plain = unsafe {
+            pid != 0
+                && pid != s.me
+                && IsWindowVisible(h).as_bool()
+                && GetWindow(h, GW_OWNER).map_or(true, |o| o.is_invalid())
+                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+                && GetWindowRect(h, &mut r).is_ok()
+                && r.right - r.left >= 300
+                && r.bottom - r.top >= 200
+        };
+        let ours = plain
+            && crate::tasklist::process_exe_path(pid)
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .is_some_and(|n| crate::APP_EXE_NAMES.iter().any(|a| n.eq_ignore_ascii_case(a)));
+        if ours {
+            s.found = Some((h, pid));
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search { me: std::process::id(), found: None };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize));
+        let Some((target, pid)) = search.found else { return false };
+        if GetForegroundWindow() == target {
+            return true;
+        }
+        let mut r = RECT::default();
+        let _ = GetWindowRect(target, &mut r);
+        let Ok(own) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), w!(""), WS_POPUP, r.left + 40, r.top + 40, 1, 1, None, None, None, None) else { return false };
+        let _ = SetLayeredWindowAttributes(own, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA);
+        let pump = || {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        };
+        let _ = ShowWindow(own, SW_SHOWNORMAL);
+        let _ = SetForegroundWindow(own);
+        let mut got = false;
+        for _ in 0..20 {
+            pump();
+            if GetForegroundWindow() == own {
+                got = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = AllowSetForegroundWindow(pid);
+        let mut front = false;
+        for _ in 0..20 {
+            let _ = SetForegroundWindow(target);
+            pump();
+            if GetForegroundWindow() == target {
+                front = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = DestroyWindow(own);
+        crate::handover::trace(&format!("second: own window in front {got}, the running program's window in front {front}"));
+        front
+    }
+}
+
 /// Closes the Start menu with an Escape, which goes to it as the window in front; nothing when it is not in front.
 pub fn close_start_menu() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_ESCAPE};
@@ -370,6 +470,26 @@ pub fn close_start_menu() {
     unsafe {
         SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
+}
+
+/// Whether what is seen at `p` belongs to this program, as UI Automation has it. `WindowFromPoint` alone is not enough: Windows'
+/// Start menu lies in a band of its own, and a point it covers can still answer with the window beneath, so a click meant for our
+/// title bar pressed one of Start's tiles and opened some program. False when it cannot be told, or not in time. Not for the UI
+/// thread: our own window is asked too.
+fn ours_at(p: windows::Win32::Foundation::POINT) -> bool {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let ours = (|| -> windows::core::Result<bool> {
+            let ui: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            Ok(ui.ElementFromPoint(p)?.CurrentProcessId()? as u32 == std::process::id())
+        })();
+        CoUninitialize();
+        let _ = tx.send(ours.unwrap_or(false));
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(700)).unwrap_or(false)
 }
 
 /// A click on an empty stretch of `hwnd`'s title bar, made as the user would: the one way a window comes to the front over
@@ -404,7 +524,7 @@ pub fn click_title_bar(hwnd: isize, n: usize) -> Option<bool> {
                 .map(|x| POINT { x, y })
                 .filter(|p| {
                     let under = WindowFromPoint(*p);
-                    !under.is_invalid() && GetAncestor(under, GA_ROOT) == h
+                    !under.is_invalid() && GetAncestor(under, GA_ROOT) == h && ours_at(*p)
                 })
                 .collect()
         });

@@ -71,6 +71,14 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
     exec(path, None, None)
 }
 
+/// Stephen's patch: opens `target` (a folder, or a `shell:` place) in Windows' own File Explorer, whatever the default file manager
+/// is: rustyfiles takes the "open" verb of folders and drives, never "explore".
+pub fn open_in_file_explorer(target: &Path) -> anyhow::Result<()> {
+    // (or the window would be taken over as soon as it showed, where Explorer's windows are caught)
+    crate::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
+    exec(target, Some("explore"), None)
+}
+
 /// Shows the shell's "Open with" chooser for `path`, and opens the file with the app picked there (with "Always" the app becomes the
 /// type's default). Modal: run it on the STA shell thread.
 ///
@@ -144,6 +152,20 @@ pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
         std::process::Command::new(powershell()).current_dir(dir).spawn()?;
     }
     Ok(())
+}
+
+/// Stephen's patch: what "Open in Terminal" starts, as something the shell can give an icon of: the chosen program, else Windows
+/// Terminal (its app entry: the alias `wt.exe` has no picture), else PowerShell. In `open_terminal`'s order.
+pub fn terminal_icon_source() -> String {
+    let chosen = TERMINAL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !chosen.is_empty() && Path::new(&chosen).is_file() {
+        return chosen;
+    }
+    static WT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *WT.get_or_init(|| windows_terminal().is_some()) {
+        return r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_string();
+    }
+    powershell().to_string_lossy().into_owned()
 }
 
 /// Windows Terminal by its full path (the app alias Windows puts in the user's WindowsApps folder), `None` when it is not installed.
